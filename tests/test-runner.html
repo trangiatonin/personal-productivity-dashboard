@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Validation Core Tests</title>
+  </head>
+  <body>
+    <pre id="test-output">Running tests...</pre>
+    <script type="module">
+      import { runValidationTests } from "./validation.test.js";
+      import { runExportTests } from "./export.test.js";
+
+      const outputEl = document.getElementById("test-output");
+      try {
+        const validation = runValidationTests();
+        const exportTests = runExportTests();
+        const summary = {
+          total: validation.total + exportTests.total,
+          passed: validation.passed + exportTests.passed,
+          failed: validation.failed + exportTests.failed,
+          suites: { validation, export: exportTests },
+        };
+        outputEl.dataset.status = summary.failed === 0 ? "PASS" : "FAIL";
+        outputEl.textContent = JSON.stringify(summary, null, 2);
+      } catch (error) {
+        outputEl.dataset.status = "ERROR";
+        outputEl.textContent = `Runner error: ${error?.stack || error?.message || error}`;
+      }
+    </script>
+  </body>
+</html>
