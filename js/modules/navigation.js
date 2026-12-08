@@ -100,20 +100,26 @@ export function registerNavigationRoutes(router, documentRef = globalThis.docume
           const status = content.querySelector("[data-export-status]");
           status.textContent = "Đang tạo tệp sao lưu…";
           status.dataset.state = "pending";
-          // Repository reads are deliberately synchronous and sequential.
-          const backup = createBackup();
-          if (!backup.ok) {
-            status.textContent = `Xuất thất bại (${backup.error.collection ?? backup.error.code}). Dữ liệu chưa được tải xuống.`;
-            status.dataset.state = "error";
-            button.disabled = false;
-            return;
-          }
-          const result = downloadBackup(backup.json);
-          status.textContent = result.ok
-            ? "Trình duyệt đã khởi tạo tải xuống tệp sao lưu."
-            : "Không thể khởi tạo tải xuống. Vui lòng thử lại.";
-          status.dataset.state = result.ok ? "success" : "error";
-          button.disabled = false;
+          void (async () => {
+            try {
+              const backup = await createBackup();
+              if (!backup.ok) {
+                status.textContent = `Xuất thất bại (${backup.error.collection ?? backup.error.code}). Dữ liệu chưa được tải xuống.`;
+                status.dataset.state = "error";
+                return;
+              }
+              const result = downloadBackup(backup.json);
+              status.textContent = result.ok
+                ? "Trình duyệt đã khởi tạo tải xuống tệp sao lưu."
+                : "Không thể khởi tạo tải xuống. Vui lòng thử lại.";
+              status.dataset.state = result.ok ? "success" : "error";
+            } catch {
+              status.textContent = "Không thể tạo tệp sao lưu. Vui lòng thử lại.";
+              status.dataset.state = "error";
+            } finally {
+              button.disabled = false;
+            }
+          })();
         });
         settingsListenerRegistered = true;
       }

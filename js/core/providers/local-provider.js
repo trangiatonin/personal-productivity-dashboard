@@ -40,11 +40,11 @@ export function createLocalProvider(storage = storageService) {
     if (!result?.ok) {
       return errorResult(mapStorageError(result?.error), result?.error?.message ?? "Không thể đọc collection.", result?.error);
     }
-    if (result.found === false) return { ok: true, records: [] };
+    if (result.found === false) return { ok: true, records: [], exists: false };
     if (result.found !== true || !Array.isArray(result.value)) {
       return errorResult("PROVIDER_ERROR", "Dữ liệu collection không hợp lệ.", result);
     }
-    return { ok: true, records: result.value };
+    return { ok: true, records: result.value, exists: true };
   }
 
   function write(collection, records) {
@@ -61,7 +61,7 @@ export function createLocalProvider(storage = storageService) {
   return {
     async getAll(collection) {
       const result = read(collection);
-      return result.ok ? { ok: true, records: result.records } : result;
+      return result.ok ? { ok: true, records: result.records, exists: result.exists } : result;
     },
     async getById(collection, id) {
       if (!validId(id)) return errorResult("CONSTRAINT_VIOLATION", "ID phải là chuỗi không rỗng hoặc số hữu hạn.");

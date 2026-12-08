@@ -33,10 +33,10 @@ test("reads missing and existing collections and preserves record fields", async
   const record = { id: 1, title: "Task", createdAt: timestamp, updatedAt: timestamp, extra: null };
   const raw = memoryStorage({ "ppd:collection:tasks": JSON.stringify([record]) });
   const provider = createLocalProvider(serviceFor(raw));
-  assert.deepEqual(await provider.getAll("tasks"), { ok: true, records: [record] });
+  assert.deepEqual(await provider.getAll("tasks"), { ok: true, records: [record], exists: true });
   assert.deepEqual(await provider.getById("tasks", 1), { ok: true, found: true, record });
   assert.deepEqual(await provider.getById("tasks", "1"), { ok: true, found: false, record: null });
-  assert.deepEqual(await provider.getAll("habits"), { ok: true, records: [] });
+  assert.deepEqual(await provider.getAll("habits"), { ok: true, records: [], exists: false });
   assert.deepEqual(record.createdAt, timestamp);
 });
 

@@ -1,4 +1,4 @@
-import { storageService } from "./storage.js";
+import { localProvider, createLocalProvider } from "./providers/local-provider.js";
 import { validator as defaultValidator } from "./validation.js";
 
 /** Business data collections managed by the repository. */
@@ -50,7 +50,7 @@ function makeId() {
 }
 
 function createRepositoryError(operation, storageResult, collection) {
-  const storageError = storageResult?.error;
+  const storageError = storageResult?.error?.details ?? storageResult?.error;
   const cause = storageError
     ? { code: storageError.code ?? "UNKNOWN_STORAGE_ERROR", message: storageError.message }
     : null;
@@ -80,11 +80,14 @@ function validationFailure(collection, errors) {
 }
 
 /**
- * Create a repository backed by the shared Storage Service.
- * The optional service and validator arguments support isolated tests without
- * changing the application's default LocalStorage-backed repository.
+ * Create a repository backed by an async provider. The optional validator
+ * supports isolated tests without changing the application's default provider.
  */
-export function createRepository(storage = storageService, options = {}) {
+export function createRepository(provider = localProvider, options = {}) {
+  // Accept the legacy Storage Service injection as a migration convenience.
+  const dataProvider = typeof provider?.getAll === "function"
+    ? provider
+    : createLocalProvider(provider);
   const recordValidator = options?.validator ?? defaultValidator;
   function validateCollection(collection) {
     if (typeof collection !== "string" || !VALID_COLLECTIONS.has(collection)) {
@@ -94,10 +97,10 @@ export function createRepository(storage = storageService, options = {}) {
       );
     }
 
-    return { ok: true, storageKey: `collection:${collection}` };
+    return { ok: true };
   }
 
-  function readCollection(collection) {
+  async function readCollection(collection) {
     const validation = validateCollection(collection);
     if (!validation.ok) {
       return validation;
@@ -105,27 +108,15 @@ export function createRepository(storage = storageService, options = {}) {
 
     let result;
     try {
-      result = storage.get(validation.storageKey);
-    } catch {
-      return createRepositoryError("đọc", null, collection);
+      result = await dataProvider.getAll(collection);
+    } catch (cause) {
+      return createRepositoryError("đọc", { error: { code: "PROVIDER_ERROR", message: cause?.message } }, collection);
     }
 
     if (!result || result.ok !== true) {
-      return createRepositoryError("đọc", result, collection);
+      return createRepositoryError("đọc", { error: result?.error }, collection);
     }
-
-    if (result.found === false) {
-      return { ok: true, collection, records: [], exists: false };
-    }
-
-    if (result.found !== true) {
-      return failure(
-        "STORAGE_ERROR",
-        `Storage Service trả về kết quả đọc không hợp lệ cho collection "${collection}".`,
-      );
-    }
-
-    if (!Array.isArray(result.value)) {
+    if (!Array.isArray(result.records)) {
       return failure(
         "INVALID_COLLECTION_DATA",
         `Dữ liệu collection "${collection}" phải là một array.`,
@@ -133,7 +124,7 @@ export function createRepository(storage = storageService, options = {}) {
     }
 
     const seenIds = new Set();
-    for (const record of result.value) {
+    for (const record of result.records) {
       if (!isRecordObject(record) || !isValidId(record.id)) {
         return failure(
           "INVALID_COLLECTION_DATA",
@@ -150,30 +141,32 @@ export function createRepository(storage = storageService, options = {}) {
       seenIds.add(record.id);
     }
 
-    return { ok: true, collection, records: result.value, exists: true };
+    return { ok: true, collection, records: result.records, exists: result.exists !== false };
   }
 
-  function writeCollection(collection, records) {
+  async function persistRecord(operation, collection, id, record) {
     let result;
     try {
-      result = storage.set(`collection:${collection}`, records);
-    } catch {
-      return createRepositoryError("ghi", null, collection);
+      if (operation === "create") result = await dataProvider.create(collection, record);
+      else if (operation === "update") result = await dataProvider.update(collection, id, record);
+      else result = await dataProvider.delete(collection, id);
+    } catch (cause) {
+      return createRepositoryError("ghi", { error: { code: "PROVIDER_ERROR", message: cause?.message } }, collection);
     }
 
     if (!result || result.ok !== true) {
-      return createRepositoryError("ghi", result, collection);
+      return createRepositoryError("ghi", { error: result?.error }, collection);
     }
 
     return { ok: true };
   }
 
-  function getAll(collection) {
-    const result = readCollection(collection);
+  async function getAll(collection) {
+    const result = await readCollection(collection);
     return result.ok ? { ok: true, records: result.records } : result;
   }
 
-  function getById(collection, id) {
+  async function getById(collection, id) {
     if (!isValidId(id)) {
       return failure("INVALID_ID", "ID phải là chuỗi không rỗng hoặc số hữu hạn.", {
         found: false,
@@ -181,7 +174,7 @@ export function createRepository(storage = storageService, options = {}) {
       });
     }
 
-    const result = readCollection(collection);
+    const result = await readCollection(collection);
     if (!result.ok) {
       return { ...result, found: false, record: null };
     }
@@ -190,7 +183,7 @@ export function createRepository(storage = storageService, options = {}) {
     return { ok: true, found: record !== null, record };
   }
 
-  function buildReferenceOptions(currentCollection, currentRecords, record) {
+  async function buildReferenceOptions(currentCollection, currentRecords, record) {
     const snapshots = {};
     const needed = new Set();
     if (currentCollection === "tasks") {
@@ -213,7 +206,7 @@ export function createRepository(storage = storageService, options = {}) {
         snapshots[name] = currentRecords;
         continue;
       }
-      const colResult = readCollection(name);
+      const colResult = await readCollection(name);
       if (!colResult.ok) return { ...colResult, collection: name };
       snapshots[name] = colResult.records;
     }
@@ -247,8 +240,8 @@ export function createRepository(storage = storageService, options = {}) {
     }]);
   }
 
-  function create(collection, data) {
-    const result = readCollection(collection);
+  async function create(collection, data) {
+    const result = await readCollection(collection);
     if (!result.ok) {
       return result;
     }
@@ -286,7 +279,7 @@ export function createRepository(storage = storageService, options = {}) {
       return failure("INVALID_RECORD", "Không thể đọc dữ liệu bản ghi đầu vào.");
     }
 
-    const referenceOptions = buildReferenceOptions(collection, result.records, record);
+    const referenceOptions = await buildReferenceOptions(collection, result.records, record);
     if (!referenceOptions.ok) return referenceOptions;
     const validation = recordValidator.validateRecord(collection, record, {
       mode: "stored",
@@ -299,19 +292,16 @@ export function createRepository(storage = storageService, options = {}) {
     const cycleFailure = validateCycle(collection, result.records, validation.value);
     if (cycleFailure) return cycleFailure;
 
-    const writeResult = writeCollection(collection, [
-      ...result.records,
-      validation.value,
-    ]);
+    const writeResult = await persistRecord("create", collection, id, validation.value);
     return writeResult.ok ? { ok: true, record: validation.value } : writeResult;
   }
 
-  function update(collection, id, updates) {
+  async function update(collection, id, updates) {
     if (!isValidId(id)) {
       return failure("INVALID_ID", "ID phải là chuỗi không rỗng hoặc số hữu hạn.");
     }
 
-    const result = readCollection(collection);
+    const result = await readCollection(collection);
     if (!result.ok) {
       return result;
     }
@@ -344,7 +334,7 @@ export function createRepository(storage = storageService, options = {}) {
       return failure("INVALID_UPDATES", "Không thể đọc dữ liệu cập nhật.");
     }
 
-    const referenceOptions = buildReferenceOptions(collection, result.records, candidateRecord);
+    const referenceOptions = await buildReferenceOptions(collection, result.records, candidateRecord);
     if (!referenceOptions.ok) return referenceOptions;
     const validation = recordValidator.validateRecord(collection, candidateRecord, {
       mode: "update",
@@ -360,20 +350,18 @@ export function createRepository(storage = storageService, options = {}) {
     const cycleFailure = validateCycle(collection, candidateRecords, validation.value);
     if (cycleFailure) return cycleFailure;
 
-    const updatedRecords = [...result.records];
-    updatedRecords[index] = validation.value;
-    const writeResult = writeCollection(collection, updatedRecords);
+    const writeResult = await persistRecord("update", collection, id, validation.value);
     return writeResult.ok ? { ok: true, record: validation.value } : writeResult;
   }
 
-  function remove(collection, id) {
+  async function remove(collection, id) {
     if (!isValidId(id)) {
       return failure("INVALID_ID", "ID phải là chuỗi không rỗng hoặc số hữu hạn.", {
         deleted: false,
       });
     }
 
-    const result = readCollection(collection);
+    const result = await readCollection(collection);
     if (!result.ok) {
       return { ...result, deleted: false };
     }
@@ -402,7 +390,7 @@ export function createRepository(storage = storageService, options = {}) {
       ],
     }[collection] ?? [];
     for (const [source, field, noteType] of restrictions) {
-      const sourceResult = source === collection ? result : readCollection(source);
+      const sourceResult = source === collection ? result : await readCollection(source);
       if (!sourceResult.ok) return { ...sourceResult, deleted: false };
       const refs = sourceResult.records.filter((item) =>
         item[field] === id && (noteType === undefined || item.linkedEntityType === noteType),
@@ -420,8 +408,7 @@ export function createRepository(storage = storageService, options = {}) {
       }
     }
 
-    const remainingRecords = result.records.filter((record) => record.id !== id);
-    const writeResult = writeCollection(collection, remainingRecords);
+    const writeResult = await persistRecord("delete", collection, id);
     return writeResult.ok ? { ok: true, deleted: true, found: true } : writeResult;
   }
 

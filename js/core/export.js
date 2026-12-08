@@ -4,12 +4,12 @@ export const BACKUP_FORMAT = "personal-productivity-dashboard-backup";
 export const BACKUP_VERSION = 1;
 
 /** Read a best-effort sequential snapshot and serialize it without normalization. */
-export function createBackup(repository = defaultRepository, clock = () => new Date()) {
+export async function createBackup(repository = defaultRepository, clock = () => new Date()) {
   const collections = {};
   for (const name of COLLECTIONS) {
     let result;
     try {
-      result = repository.getAll(name);
+      result = await repository.getAll(name);
     } catch (cause) {
       return { ok: false, error: { code: "COLLECTION_READ_FAILED", message: `Không thể đọc collection "${name}".`, collection: name, cause } };
     }

@@ -12,8 +12,8 @@
 
       const outputEl = document.getElementById("test-output");
       try {
-        const validation = runValidationTests();
-        const exportTests = runExportTests();
+        const validation = await runValidationTests();
+        const exportTests = await runExportTests();
         const summary = {
           total: validation.total + exportTests.total,
           passed: validation.passed + exportTests.passed,

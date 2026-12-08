@@ -165,20 +165,49 @@ function stripSystemFields(record) {
   return rest;
 }
 
-export function runValidationTests() {
+export async function runValidationTests() {
   const results = [];
 
-  function test(name, fn) {
+  async function test(name, fn) {
     try {
-      fn();
+      await fn();
       results.push({ name, passed: true });
     } catch (error) {
       results.push({ name, passed: false, error: error.message });
     }
   }
 
+  await test("Repository public CRUD methods always return Promises", async () => {
+    const repo = createRepository({
+      async getAll() { return { ok: true, records: [], exists: false }; },
+      async create() { return { ok: true }; },
+      async update() { return { ok: true }; },
+      async delete() { return { ok: true }; },
+    });
+    const calls = [repo.getAll("tasks"), repo.getById("tasks", 1), repo.create("tasks", null), repo.update("tasks", 1, null), repo.delete("tasks", 1)];
+    assert(calls.every((call) => call instanceof Promise), "all CRUD methods must return Promises");
+    await Promise.all(calls);
+  });
+
+  await test("Repository normalizes rejected provider reads and writes without hiding failures", async () => {
+    let writes = 0;
+    const readFailure = createRepository({ async getAll() { throw new Error("offline"); } });
+    const read = await readFailure.getAll("tasks");
+    assert(!read.ok && read.error.code === "STORAGE_ERROR", "provider rejection must be surfaced as an error");
+    const writeFailure = createRepository({
+      async getAll() { return { ok: true, records: [], exists: true }; },
+      async create() { writes += 1; return { ok: false, error: { code: "NETWORK_ERROR", message: "offline" } }; },
+    }, { validator: { validateRecord(_collection, record) { return record.title === "" ? { ok: false, errors: [{ path: "title" }] } : { ok: true, value: record, errors: [] }; } } });
+    const invalid = await writeFailure.create("tasks", { id: "invalid-title", title: "" });
+    assert(!invalid.ok, "invalid data must fail before provider write");
+    assertEqual(writes, 0, "validation failure must not call provider write");
+    const valid = await writeFailure.create("tasks", { id: "valid", title: "Task" });
+    assert(!valid.ok && valid.error.code === "STORAGE_ERROR", "provider write error must remain visible");
+    assertEqual(writes, 1, "validated data should reach provider once");
+  });
+
   // --- Valid cases ---
-  test("Valid stored & create records for all 6 collections", () => {
+  await test("Valid stored & create records for all 6 collections", async () => {
     const fixtures = makeFixtures();
     for (const collection of VALID_COLLECTIONS) {
       const storedResult = validator.validateRecord(
@@ -205,7 +234,7 @@ export function runValidationTests() {
     }
   });
 
-  test("All approved enums are accepted", () => {
+  await test("All approved enums are accepted", async () => {
     const fixtures = makeFixtures();
     for (const status of TASK_STATUSES) {
       const res = validator.validateRecord(
@@ -241,7 +270,7 @@ export function runValidationTests() {
     }
   });
 
-  test("Valid leap-year calendar date, non-UTC offset timestamp, and optional nulls", () => {
+  await test("Valid leap-year calendar date, non-UTC offset timestamp, and optional nulls", async () => {
     const fixtures = makeFixtures();
     const habitRes = validator.validateRecord(
       "habits",
@@ -273,7 +302,7 @@ export function runValidationTests() {
     assert(goalRes.ok, "nullable goal fields accept null");
   });
 
-  test("Valid cross-collection references and valid collection batch", () => {
+  await test("Valid cross-collection references and valid collection batch", async () => {
     const fixtures = makeFixtures();
     const snapshots = {
       projects: [fixtures.projects],
@@ -318,7 +347,7 @@ export function runValidationTests() {
     assert(batchRes.ok && batchRes.value.length === 2, "valid collection should pass");
   });
 
-  test("Update mode preserves immutable id/createdAt and validates merged patch", () => {
+  await test("Update mode preserves immutable id/createdAt and validates merged patch", async () => {
     const fixtures = makeFixtures();
     const res = validator.validateRecord(
       "tasks",
@@ -331,7 +360,7 @@ export function runValidationTests() {
   });
 
   // --- Invalid cases ---
-  test("Rejects invalid collection and non-plain-object records", () => {
+  await test("Rejects invalid collection and non-plain-object records", async () => {
     const colRes = validator.validateRecord("unknown", {});
     assert(!colRes.ok && colRes.errors[0].code === VALIDATION_ERROR_CODES.INVALID_COLLECTION);
 
@@ -341,7 +370,7 @@ export function runValidationTests() {
     }
   });
 
-  test("Rejects missing required fields, whitespace-only titles/names, and wrong types", () => {
+  await test("Rejects missing required fields, whitespace-only titles/names, and wrong types", async () => {
     const fixtures = makeFixtures();
     const res = validator.validateRecord(
       "tasks",
@@ -356,7 +385,7 @@ export function runValidationTests() {
     assertEqual(byPath.priority, VALIDATION_ERROR_CODES.INVALID_TYPE);
   });
 
-  test("Rejects invalid calendar dates, nonexistent leap dates, and timezone-less timestamps", () => {
+  await test("Rejects invalid calendar dates, nonexistent leap dates, and timezone-less timestamps", async () => {
     const fixtures = makeFixtures();
     for (const badDate of ["2023-02-29", "2026-04-31", "2026-13-01", "2026/12/01", "2026-12-01T00:00:00Z"]) {
       const res = validator.validateRecord(
@@ -377,7 +406,7 @@ export function runValidationTests() {
     }
   });
 
-  test("Rejects invalid finance.amountMinor edge values", () => {
+  await test("Rejects invalid finance.amountMinor edge values", async () => {
     const fixtures = makeFixtures();
     for (const badAmount of [0, -100, 12.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, "100"]) {
       const res = validator.validateRecord(
@@ -389,7 +418,7 @@ export function runValidationTests() {
     }
   });
 
-  test("Rejects blank IDs, detects duplicates, and rejects unknown fields", () => {
+  await test("Rejects blank IDs, detects duplicates, and rejects unknown fields", async () => {
     const fixtures = makeFixtures();
     const res1 = validator.validateRecord(
       "tasks",
@@ -409,7 +438,7 @@ export function runValidationTests() {
     assert(batchRes.errors.some((e) => e.path === "[1].id" && e.code === VALIDATION_ERROR_CODES.DUPLICATE_ID));
   });
 
-  test("Accepts finite numeric IDs and rejects invalid numeric/string IDs", () => {
+  await test("Accepts finite numeric IDs and rejects invalid numeric/string IDs", async () => {
     const fixtures = makeFixtures();
     for (const id of [1, 0, -1, 1.25]) {
       const result = validator.validateRecord("tasks", { ...fixtures.tasks, id }, { mode: "stored" });
@@ -437,7 +466,7 @@ export function runValidationTests() {
     assertEqual(paddedString.value.id, " task-1 ", "ID string must not be trimmed or rewritten");
   });
 
-  test("Detects duplicate numeric IDs while keeping number and string IDs distinct", () => {
+  await test("Detects duplicate numeric IDs while keeping number and string IDs distinct", async () => {
     const fixtures = makeFixtures();
     const numericDuplicate = validator.validateCollection("tasks", [
       { ...fixtures.tasks, id: 7 },
@@ -453,7 +482,7 @@ export function runValidationTests() {
     assert(mixedTypes.ok, "numeric 1 and string \"1\" are distinct IDs");
   });
 
-  test("Rejects immutable id and createdAt changes during update", () => {
+  await test("Rejects immutable id and createdAt changes during update", async () => {
     const fixtures = makeFixtures();
     const res = validator.validateRecord(
       "tasks",
@@ -466,7 +495,7 @@ export function runValidationTests() {
     assertEqual(codes.createdAt, VALIDATION_ERROR_CODES.IMMUTABLE_FIELD);
   });
 
-  test("Rejects asymmetric note link fields and invalid/missing references", () => {
+  await test("Rejects asymmetric note link fields and invalid/missing references", async () => {
     const fixtures = makeFixtures();
     const half1 = validator.validateRecord(
       "notes",
@@ -511,7 +540,7 @@ export function runValidationTests() {
     assert(!unspecNoteType.ok && unspecNoteType.errors[0].code === VALIDATION_ERROR_CODES.INVALID_REFERENCE);
   });
 
-  test("Validates habits schedule/target as plain JSON-safe objects without inventing sub-rules", () => {
+  await test("Validates habits schedule/target as plain JSON-safe objects without inventing sub-rules", async () => {
     const fixtures = makeFixtures();
     assert(UNSPECIFIED_SUBSCHEMAS["habits.schedule"]);
     assert(UNSPECIFIED_SUBSCHEMAS["habits.target"]);
@@ -539,7 +568,7 @@ export function runValidationTests() {
   });
 
   // --- Boundary cases ---
-  test("Handles Unicode/emoji, tags edge cases, goal -0/decimals, undefined vs null, and deterministic error sorting", () => {
+  await test("Handles Unicode/emoji, tags edge cases, goal -0/decimals, undefined vs null, and deterministic error sorting", async () => {
     const fixtures = makeFixtures();
     const goalRes = validator.validateRecord(
       "goals",
@@ -588,7 +617,7 @@ export function runValidationTests() {
     assertDeepEqual(orderA.errors, orderB.errors, "error order must be deterministic");
   });
 
-  test("Does not mutate caller input or expose sensitive values in errors", () => {
+  await test("Does not mutate caller input or expose sensitive values in errors", async () => {
     const fixtures = makeFixtures();
     const input = { ...fixtures.notes, content: "Bí mật tài khoản ngân hàng 9999", tags: ["a"], isPinned: "yes" };
     const snapshotBefore = JSON.stringify(input);
@@ -599,13 +628,13 @@ export function runValidationTests() {
   });
 
   // --- Repository integration tests ---
-  test("Repository create & update block invalid records without calling writeCollection", () => {
+  await test("Repository create & update block invalid records without calling writeCollection", async () => {
     const fixtures = makeFixtures();
     const rawStorage = createMemoryStorage();
     const storage = createStorageService(() => rawStorage);
     const repo = createRepository(storage);
 
-    const badCreate = repo.create("tasks", {
+    const badCreate = await repo.create("tasks", {
       ...stripSystemFields(fixtures.tasks),
       title: "   ",
     });
@@ -615,12 +644,12 @@ export function runValidationTests() {
     assert(Array.isArray(badCreate.error.details.errors) && badCreate.error.details.errors.length > 0);
     assertEqual(rawStorage.setCalls, 0, "invalid create must not write to storage");
 
-    const goodCreate = repo.create("tasks", stripSystemFields(fixtures.tasks));
+    const goodCreate = await repo.create("tasks", stripSystemFields(fixtures.tasks));
     assert(goodCreate.ok, `valid create should succeed: ${JSON.stringify(goodCreate.error)}`);
     assertEqual(rawStorage.setCalls, 1);
 
     rawStorage.resetSetCalls();
-    const badUpdate = repo.update("tasks", goodCreate.record.id, {
+    const badUpdate = await repo.update("tasks", goodCreate.record.id, {
       id: "tampered-id",
       status: "invalid_status",
     });
@@ -629,29 +658,29 @@ export function runValidationTests() {
     assertEqual(rawStorage.setCalls, 0, "invalid update must not write to storage");
     assert(badUpdate.error.details.errors.some((e) => e.path === "id" && e.code === VALIDATION_ERROR_CODES.IMMUTABLE_FIELD));
 
-    const readBack = repo.getById("tasks", goodCreate.record.id);
+    const readBack = await repo.getById("tasks", goodCreate.record.id);
     assert(readBack.ok && readBack.found && readBack.record.title === fixtures.tasks.title);
   });
 
-  test("Repository preserves legacy storage error handling and does not silently mutate legacy reads", () => {
+  await test("Repository preserves legacy storage error handling and does not silently mutate legacy reads", async () => {
     // Corrupted JSON stays INVALID_COLLECTION_DATA
     const badJsonStorage = createMemoryStorage({ "ppd:collection:tasks": "{broken json" });
     const badJsonRepo = createRepository(createStorageService(() => badJsonStorage));
-    const readCorrupt = badJsonRepo.getAll("tasks");
+    const readCorrupt = await badJsonRepo.getAll("tasks");
     assert(!readCorrupt.ok && readCorrupt.error.code === "INVALID_COLLECTION_DATA");
 
     // Quota exceeded on write stays STORAGE_ERROR with QUOTA_EXCEEDED cause
     const fixtures = makeFixtures();
     const quotaRaw = createMemoryStorage({}, { quotaExceeded: true });
     const quotaRepo = createRepository(createStorageService(() => quotaRaw));
-    const quotaCreate = quotaRepo.create("tasks", stripSystemFields(fixtures.tasks));
+    const quotaCreate = await quotaRepo.create("tasks", stripSystemFields(fixtures.tasks));
     assert(!quotaCreate.ok);
     assertEqual(quotaCreate.error.code, "STORAGE_ERROR");
     assertEqual(quotaCreate.cause.code, "QUOTA_EXCEEDED");
 
     // Unavailable storage stays STORAGE_ERROR with STORAGE_UNAVAILABLE cause
     const unavailRepo = createRepository(createStorageService(() => null));
-    const unavailCreate = unavailRepo.create("tasks", stripSystemFields(fixtures.tasks));
+    const unavailCreate = await unavailRepo.create("tasks", stripSystemFields(fixtures.tasks));
     assert(!unavailCreate.ok);
     assertEqual(unavailCreate.error.code, "STORAGE_ERROR");
     assertEqual(unavailCreate.cause.code, "STORAGE_UNAVAILABLE");
@@ -661,12 +690,12 @@ export function runValidationTests() {
       "ppd:collection:tasks": JSON.stringify([{ id: "legacy-1", title: "Old task" }]),
     });
     const legacyRepo = createRepository(createStorageService(() => legacyRaw));
-    const legacyRead = legacyRepo.getAll("tasks");
+    const legacyRead = await legacyRepo.getAll("tasks");
     assert(legacyRead.ok && legacyRead.records.length === 1 && legacyRead.records[0].id === "legacy-1");
     assertEqual(legacyRaw.setCalls, 0, "reading legacy data must not rewrite storage");
   });
 
-  test("validateCollection reports per-item results and rejects non-array input", () => {
+  await test("validateCollection reports per-item results and rejects non-array input", async () => {
     const fixtures = makeFixtures();
     const nonArray = validator.validateCollection("tasks", { items: [] });
     assert(!nonArray.ok && nonArray.errors[0].code === VALIDATION_ERROR_CODES.INVALID_TYPE);
@@ -683,7 +712,7 @@ export function runValidationTests() {
     assert(mixed.items[2].ok === false && mixed.items[2].errors[0].code === VALIDATION_ERROR_CODES.DUPLICATE_ID);
   });
 
-  test("validateReferences direct API ignores null foreign keys and validates non-null links", () => {
+  await test("validateReferences direct API ignores null foreign keys and validates non-null links", async () => {
     const fixtures = makeFixtures();
     const noRefNeeded = validator.validateReferences("tasks", fixtures.tasks, null);
     assert(noRefNeeded.ok, "all-null foreign keys pass without snapshots");
@@ -703,7 +732,7 @@ export function runValidationTests() {
     assert(directValid.ok);
   });
 
-  test("Validates numeric foreign keys and resolves references with strict equality", () => {
+  await test("Validates numeric foreign keys and resolves references with strict equality", async () => {
     const fixtures = makeFixtures();
     const numericProject = { ...fixtures.projects, id: 1 };
     const taskWithNumericReference = { ...fixtures.tasks, projectId: 1 };
@@ -738,7 +767,7 @@ export function runValidationTests() {
     assert(schemaValidated.ok, "numeric foreign keys should pass field validation");
   });
 
-  test("Distinguishes null, missing property, and explicit undefined on optional fields", () => {
+  await test("Distinguishes null, missing property, and explicit undefined on optional fields", async () => {
     const fixtures = makeFixtures();
     const baseGoal = stripSystemFields(fixtures.goals);
 
@@ -754,7 +783,7 @@ export function runValidationTests() {
     assert(!withMissing.ok && withMissing.errors.some((e) => e.path === "unit" && e.code === VALIDATION_ERROR_CODES.REQUIRED));
   });
 
-  test("Repository with checkReferences validates cross-collection links", () => {
+  await test("Repository with checkReferences validates cross-collection links", async () => {
     const fixtures = makeFixtures();
     const rawStorage = createMemoryStorage({
       "ppd:collection:projects": JSON.stringify([fixtures.projects]),
@@ -763,7 +792,7 @@ export function runValidationTests() {
       checkReferences: true,
     });
 
-    const missingProj = repo.create("tasks", {
+    const missingProj = await repo.create("tasks", {
       ...stripSystemFields(fixtures.tasks),
       projectId: "non-existent-project",
     });
@@ -772,7 +801,7 @@ export function runValidationTests() {
     assertEqual(missingProj.error.details.errors[0].code, VALIDATION_ERROR_CODES.REFERENCE_NOT_FOUND);
     assertEqual(rawStorage.setCalls, 0);
 
-    const validProj = repo.create("tasks", {
+    const validProj = await repo.create("tasks", {
       ...stripSystemFields(fixtures.tasks),
       projectId: fixtures.projects.id,
     });
@@ -785,14 +814,14 @@ export function runValidationTests() {
       createStorageService(() => numericProjectRaw),
       { checkReferences: true },
     );
-    const numericRef = numericProjectRepo.create("tasks", {
+    const numericRef = await numericProjectRepo.create("tasks", {
       ...stripSystemFields(fixtures.tasks),
       projectId: 1,
     });
     assert(numericRef.ok, "Repository should accept and resolve a numeric foreign key");
   });
 
-  test("Repository updates numeric-ID records without coercion and rejects immutable ID changes", () => {
+  await test("Repository updates numeric-ID records without coercion and rejects immutable ID changes", async () => {
     const fixtures = makeFixtures();
     const numericTask = { ...fixtures.tasks, id: 1 };
     const rawStorage = createMemoryStorage({
@@ -800,15 +829,15 @@ export function runValidationTests() {
     });
     const repo = createRepository(createStorageService(() => rawStorage));
 
-    const updated = repo.update("tasks", 1, { status: "done" });
+    const updated = await repo.update("tasks", 1, { status: "done" });
     assert(updated.ok, `numeric-ID update should succeed: ${JSON.stringify(updated.error)}`);
     assertEqual(updated.record.id, 1, "numeric ID must remain numeric");
     assertEqual(rawStorage.setCalls, 1);
-    assert(repo.getById("tasks", 1).found);
-    assert(!repo.getById("tasks", "1").found, "string \"1\" must not match numeric 1");
+    assert((await repo.getById("tasks", 1)).found);
+    assert(!(await repo.getById("tasks", "1")).found, "string \"1\" must not match numeric 1");
 
     rawStorage.resetSetCalls();
-    const immutableFailure = repo.update("tasks", 1, { id: "1", title: "Changed" });
+    const immutableFailure = await repo.update("tasks", 1, { id: "1", title: "Changed" });
     assert(!immutableFailure.ok);
     assert(immutableFailure.error.details.errors.some(
       (e) => e.path === "id" && e.code === VALIDATION_ERROR_CODES.IMMUTABLE_FIELD,
@@ -816,28 +845,28 @@ export function runValidationTests() {
     assertEqual(rawStorage.setCalls, 0, "failed immutable-ID update must not write storage");
   });
 
-  test("Repository creates numeric IDs, distinguishes mixed ID types, and blocks numeric duplicates", () => {
+  await test("Repository creates numeric IDs, distinguishes mixed ID types, and blocks numeric duplicates", async () => {
     const fixtures = makeFixtures();
     const rawStorage = createMemoryStorage();
     const repo = createRepository(createStorageService(() => rawStorage));
-    const numeric = repo.create("tasks", { ...stripSystemFields(fixtures.tasks), id: 1 });
+    const numeric = await repo.create("tasks", { ...stripSystemFields(fixtures.tasks), id: 1 });
     assert(numeric.ok, `numeric ID create should succeed: ${JSON.stringify(numeric.error)}`);
     assertEqual(numeric.record.id, 1);
 
-    const sameDigitsString = repo.create("tasks", {
+    const sameDigitsString = await repo.create("tasks", {
       ...stripSystemFields(fixtures.tasks),
       id: "1",
     });
     assert(sameDigitsString.ok, "number 1 and string \"1\" should be distinct in Repository");
 
     rawStorage.resetSetCalls();
-    const duplicate = repo.create("tasks", { ...stripSystemFields(fixtures.tasks), id: 1 });
+    const duplicate = await repo.create("tasks", { ...stripSystemFields(fixtures.tasks), id: 1 });
     assert(!duplicate.ok);
     assertEqual(duplicate.error.code, "DUPLICATE_ID");
     assertEqual(rawStorage.setCalls, 0, "duplicate numeric ID must not write storage");
   });
 
-  test("createValidator accepts optional idFactory/clock configuration without error", () => {
+  await test("createValidator accepts optional idFactory/clock configuration without error", async () => {
     const custom = createValidator({
       idFactory: () => "custom-id",
       clock: () => "2026-12-02T00:00:00.000Z",
@@ -849,17 +878,17 @@ export function runValidationTests() {
     assert(res.ok && !("id" in res.value));
   });
 
-  test("Repository validates references by default on create/update and ignores finance category existence", () => {
+  await test("Repository validates references by default on create/update and ignores finance category existence", async () => {
     const f = makeFixtures();
     const raw = createMemoryStorage({
       "ppd:collection:projects": JSON.stringify([f.projects]),
       "ppd:collection:goals": JSON.stringify([f.goals]),
     });
     const repo = createRepository(createStorageService(() => raw));
-    const valid = repo.create("tasks", { ...stripSystemFields(f.tasks), projectId: f.projects.id, goalId: f.goals.id });
+    const valid = await repo.create("tasks", { ...stripSystemFields(f.tasks), projectId: f.projects.id, goalId: f.goals.id });
     assert(valid.ok, "existing references should pass without opting in");
     raw.resetSetCalls();
-    const missing = repo.create("tasks", { ...stripSystemFields(f.tasks), id: "missing", projectId: "absent" });
+    const missing = await repo.create("tasks", { ...stripSystemFields(f.tasks), id: "missing", projectId: "absent" });
     assert(!missing.ok && missing.error.details.errors.some((e) => e.code === VALIDATION_ERROR_CODES.REFERENCE_NOT_FOUND));
     assertEqual(raw.setCalls, 0);
     for (const [collection, data] of [
@@ -867,22 +896,22 @@ export function runValidationTests() {
       ["tasks", { ...stripSystemFields(f.tasks), id: "missing-parent", parentTaskId: "absent" }],
       ["finance", { ...stripSystemFields(f.finance), projectId: "absent" }],
     ]) {
-      const invalid = repo.create(collection, data);
+      const invalid = await repo.create(collection, data);
       assert(!invalid.ok && invalid.error.details.errors.some((e) => e.code === VALIDATION_ERROR_CODES.REFERENCE_NOT_FOUND), `${collection} missing reference should fail`);
     }
-    const finance = repo.create("finance", { ...stripSystemFields(f.finance), categoryId: "unmodeled-category" });
+    const finance = await repo.create("finance", { ...stripSystemFields(f.finance), categoryId: "unmodeled-category" });
     assert(finance.ok, "categoryId must not require a categories collection");
-    const note = repo.create("notes", { ...stripSystemFields(f.notes), linkedEntityType: "projects", linkedEntityId: f.projects.id });
+    const note = await repo.create("notes", { ...stripSystemFields(f.notes), linkedEntityType: "projects", linkedEntityId: f.projects.id });
     assert(note.ok);
-    const badNote = repo.create("notes", { ...stripSystemFields(f.notes), id: "bad-note", linkedEntityType: "habits", linkedEntityId: "h1" });
+    const badNote = await repo.create("notes", { ...stripSystemFields(f.notes), id: "bad-note", linkedEntityType: "habits", linkedEntityId: "h1" });
     assert(!badNote.ok && badNote.error.details.errors.some((e) => e.path === "linkedEntityType" && e.code === VALIDATION_ERROR_CODES.INVALID_REFERENCE));
-    const mismatched = repo.create("notes", { ...stripSystemFields(f.notes), id: "half-note", linkedEntityType: "projects", linkedEntityId: null });
+    const mismatched = await repo.create("notes", { ...stripSystemFields(f.notes), id: "half-note", linkedEntityType: "projects", linkedEntityId: null });
     assert(!mismatched.ok && mismatched.error.details.errors.some((e) => e.code === VALIDATION_ERROR_CODES.INVALID_REFERENCE));
-    const absentNote = repo.create("notes", { ...stripSystemFields(f.notes), id: "absent-note", linkedEntityType: "projects", linkedEntityId: "gone" });
+    const absentNote = await repo.create("notes", { ...stripSystemFields(f.notes), id: "absent-note", linkedEntityType: "projects", linkedEntityId: "gone" });
     assert(!absentNote.ok && absentNote.error.details.errors.some((e) => e.code === VALIDATION_ERROR_CODES.REFERENCE_NOT_FOUND));
   });
 
-  test("Repository validates parent cycles on create/update and leaves storage unchanged on failure", () => {
+  await test("Repository validates parent cycles on create/update and leaves storage unchanged on failure", async () => {
     const f = makeFixtures();
     const a = { ...f.tasks, id: "A", parentTaskId: "B" };
     const b = { ...f.tasks, id: "B", parentTaskId: null };
@@ -890,24 +919,24 @@ export function runValidationTests() {
     const raw = createMemoryStorage({ "ppd:collection:tasks": JSON.stringify([a, b, c]) });
     const repo = createRepository(createStorageService(() => raw));
     const before = raw.snapshot();
-    const two = repo.update("tasks", "B", { parentTaskId: "A" });
+    const two = await repo.update("tasks", "B", { parentTaskId: "A" });
     assert(!two.ok && two.error.details.errors.some((e) => e.meta?.reason === "TASK_CYCLE"));
     assertDeepEqual(raw.snapshot(), before);
-    const three = repo.update("tasks", "B", { parentTaskId: "C" });
+    const three = await repo.update("tasks", "B", { parentTaskId: "C" });
     assert(three.ok, "acyclic hierarchy should remain valid");
-    const self = repo.create("tasks", { ...stripSystemFields(f.tasks), id: "self", parentTaskId: "self" });
+    const self = await repo.create("tasks", { ...stripSystemFields(f.tasks), id: "self", parentTaskId: "self" });
     assert(!self.ok);
-    const child = repo.create("tasks", { ...stripSystemFields(f.tasks), id: "child", parentTaskId: "A" });
+    const child = await repo.create("tasks", { ...stripSystemFields(f.tasks), id: "child", parentTaskId: "A" });
     assert(child.ok);
   });
 
-  test("Repository rejects two-task and three-task cycles on create and update without writes", () => {
+  await test("Repository rejects two-task and three-task cycles on create and update without writes", async () => {
     const f = makeFixtures();
-    const assertCycleRejected = (raw, attempt, label) => {
+    const assertCycleRejected = async (raw, attempt, label) => {
       const repo = createRepository(createStorageService(() => raw));
       const before = raw.snapshot();
       raw.resetSetCalls();
-      const result = attempt(repo);
+      const result = await attempt(repo);
       assert(!result.ok, `${label} should be rejected`);
       assertEqual(result.error.code, "VALIDATION_FAILED", `${label} error code`);
       assert(result.error.details.errors.some(
@@ -921,18 +950,18 @@ export function runValidationTests() {
     const a = { ...f.tasks, id: "A", parentTaskId: "B" };
     const b = { ...f.tasks, id: "B", parentTaskId: null };
     const twoCycle = createMemoryStorage({ "ppd:collection:tasks": JSON.stringify([a, b]) });
-    assertCycleRejected(twoCycle, (repo) => repo.update("tasks", "B", { parentTaskId: "A" }), "two-task A -> B -> A update");
+    await assertCycleRejected(twoCycle, async (repo) => await repo.update("tasks", "B", { parentTaskId: "A" }), "two-task A -> B -> A update");
 
     const c = { ...f.tasks, id: "C", parentTaskId: null };
     const threeCycle = createMemoryStorage({ "ppd:collection:tasks": JSON.stringify([
       { ...a, parentTaskId: "B" }, { ...b, parentTaskId: "C" }, c,
     ]) });
-    assertCycleRejected(threeCycle, (repo) => repo.update("tasks", "C", { parentTaskId: "A" }), "three-task A -> B -> C -> A update");
+    await assertCycleRejected(threeCycle, async (repo) => await repo.update("tasks", "C", { parentTaskId: "A" }), "three-task A -> B -> C -> A update");
 
     const openTwoCycle = createMemoryStorage({
       "ppd:collection:tasks": JSON.stringify([{ ...a, parentTaskId: "B" }]),
     });
-    assertCycleRejected(openTwoCycle, (repo) => repo.create("tasks", {
+    await assertCycleRejected(openTwoCycle, async (repo) => await repo.create("tasks", {
       ...stripSystemFields(f.tasks), id: "B", parentTaskId: "A",
     }), "create closing two-task cycle");
 
@@ -941,7 +970,7 @@ export function runValidationTests() {
         { ...a, parentTaskId: "B" }, { ...b, parentTaskId: "C" },
       ]),
     });
-    assertCycleRejected(openThreeCycle, (repo) => repo.create("tasks", {
+    await assertCycleRejected(openThreeCycle, async (repo) => await repo.create("tasks", {
       ...stripSystemFields(f.tasks), id: "C", parentTaskId: "A",
     }), "create closing three-task cycle");
 
@@ -952,11 +981,11 @@ export function runValidationTests() {
     ]) });
     const mixedRepo = createRepository(createStorageService(() => mixed));
     const mixedBefore = mixed.snapshot();
-    const distinctTypes = mixedRepo.update("tasks", 1, { parentTaskId: "1" });
+    const distinctTypes = await mixedRepo.update("tasks", 1, { parentTaskId: "1" });
     assert(distinctTypes.ok, "number 1 and string \"1\" must remain distinct in the parent chain");
     assertEqual(mixed.setCalls, 1);
-    assert(mixedRepo.getById("tasks", 1).record.parentTaskId === "1");
-    assert(mixedRepo.getById("tasks", "1").record.parentTaskId === null);
+    assert((await mixedRepo.getById("tasks", 1)).record.parentTaskId === "1");
+    assert((await mixedRepo.getById("tasks", "1")).record.parentTaskId === null);
     assert(mixedBefore["ppd:collection:tasks"] !== mixed.snapshot()["ppd:collection:tasks"]);
 
     // Existing anomalous cycles terminate and are rejected rather than looping.
@@ -965,10 +994,10 @@ export function runValidationTests() {
       { ...f.tasks, id: "Y", parentTaskId: "X" },
       { ...f.tasks, id: "Z", parentTaskId: null },
     ]) });
-    assertCycleRejected(anomalous, (repo) => repo.update("tasks", "Z", { parentTaskId: "X" }), "update into pre-existing anomalous cycle");
+    await assertCycleRejected(anomalous, async (repo) => await repo.update("tasks", "Z", { parentTaskId: "X" }), "update into pre-existing anomalous cycle");
   });
 
-  test("Repository restricts deletes for every approved incoming reference", () => {
+  await test("Repository restricts deletes for every approved incoming reference", async () => {
     const f = makeFixtures();
     const task = { ...f.tasks, id: "task-x" };
     const goal = { ...f.goals, id: "goal-x" };
@@ -989,29 +1018,29 @@ export function runValidationTests() {
     const repo = createRepository(createStorageService(() => raw));
     for (const [collection, id] of [["projects", project.id], ["goals", goal.id], ["tasks", task.id]]) {
       const before = raw.snapshot();
-      const removed = repo.delete(collection, id);
+      const removed = await repo.delete(collection, id);
       assert(!removed.ok && removed.error.code === "REFERENCE_RESTRICTED", JSON.stringify(removed));
       assert(JSON.stringify(raw.snapshot()) === JSON.stringify(before), "delete restriction must not modify storage");
     }
-    const free = repo.delete("habits", f.habits.id);
+    const free = await repo.delete("habits", f.habits.id);
     assert(free.ok && free.deleted === true, JSON.stringify(free));
   });
 
-  test("Reference snapshot read errors preserve storage causes and never write", () => {
+  await test("Reference snapshot read errors preserve storage causes and never write", async () => {
     const f = makeFixtures();
     const raw = createMemoryStorage({ "ppd:collection:tasks": "[]" }, { throwOnGetKey: "ppd:collection:projects" });
     const repo = createRepository(createStorageService(() => raw));
-    const failed = repo.create("tasks", { ...stripSystemFields(f.tasks), projectId: "p" });
+    const failed = await repo.create("tasks", { ...stripSystemFields(f.tasks), projectId: "p" });
     assert(!failed.ok && failed.error.code === "STORAGE_ERROR");
     assertEqual(failed.cause.code, "STORAGE_READ_FAILED");
     assertEqual(raw.setCalls, 0);
     let providerCalls = 0;
     const unavailable = createRepository(createStorageService(() => (++providerCalls === 1 ? createMemoryStorage({ "ppd:collection:finance": "[]" }) : null)));
-    const unavailableResult = unavailable.create("finance", { ...stripSystemFields(f.finance), projectId: "p" });
+    const unavailableResult = await unavailable.create("finance", { ...stripSystemFields(f.finance), projectId: "p" });
     assert(!unavailableResult.ok && unavailableResult.cause.code === "STORAGE_UNAVAILABLE");
   });
 
-  test("Delete RESTRICT checks each specified relationship independently", () => {
+  await test("Delete RESTRICT checks each specified relationship independently", async () => {
     const f = makeFixtures();
     const cases = [
       ["projects", "p", "tasks", { ...f.tasks, projectId: "p" }, "projectId"],
@@ -1027,14 +1056,14 @@ export function runValidationTests() {
       const seeded = { [`ppd:collection:${target}`]: JSON.stringify([targetRecord]) };
       seeded[`ppd:collection:${source}`] = JSON.stringify(source === target ? [targetRecord, reference] : [reference]);
       const raw = createMemoryStorage(seeded);
-      const result = createRepository(createStorageService(() => raw)).delete(target, id);
+      const result = await createRepository(createStorageService(() => raw)).delete(target, id);
       assert(!result.ok && result.error.code === "REFERENCE_RESTRICTED", `${target} reference should block deletion`);
       assert(result.error.details.references.some((item) => item.collection === source && item.field === field));
       assertEqual(raw.setCalls, 0);
     }
   });
 
-  test("Delete RESTRICT allows unreferenced Projects, Goals, and Tasks", () => {
+  await test("Delete RESTRICT allows unreferenced Projects, Goals, and Tasks", async () => {
     const f = makeFixtures();
     for (const [collection, record] of [
       ["projects", { ...f.projects, id: "free-project" }],
@@ -1048,7 +1077,7 @@ export function runValidationTests() {
         "ppd:collection:notes": "[]",
       });
       const repo = createRepository(createStorageService(() => raw));
-      const result = repo.delete(collection, record.id);
+      const result = await repo.delete(collection, record.id);
       assert(result.ok && result.deleted === true && result.found === true,
         `${collection} without references should delete successfully: ${JSON.stringify(result)}`);
       assertEqual(raw.setCalls, 1, `${collection} deletion should write once`);
@@ -1057,7 +1086,7 @@ export function runValidationTests() {
     }
   });
 
-  test("Delete fails on dependent collection read errors without writes or data changes", () => {
+  await test("Delete fails on dependent collection read errors without writes or data changes", async () => {
     const f = makeFixtures();
     const cases = [
       ["projects", { ...f.projects, id: "project-read-error" }, "tasks"],
@@ -1075,7 +1104,7 @@ export function runValidationTests() {
       const raw = createMemoryStorage(seeded, { throwOnGetKey: key });
       const repo = createRepository(createStorageService(() => raw));
       const before = raw.snapshot();
-      const result = repo.delete(collection, target.id);
+      const result = await repo.delete(collection, target.id);
       assert(!result.ok && result.deleted === false, `${collection} delete should fail on ${dependent} read error`);
       assertEqual(result.error.code, "STORAGE_ERROR");
       assertEqual(result.cause.code, "STORAGE_READ_FAILED", "original storage read cause should be preserved");
@@ -1084,17 +1113,17 @@ export function runValidationTests() {
     }
   });
 
-  test("Repository update verifies valid and missing foreign keys and rejects reference-based deletion", () => {
+  await test("Repository update verifies valid and missing foreign keys and rejects reference-based deletion", async () => {
     const f = makeFixtures();
     const raw = createMemoryStorage({
       "ppd:collection:projects": JSON.stringify([f.projects]),
       "ppd:collection:tasks": JSON.stringify([{ ...f.tasks, id: "task-u" }]),
     });
     const repo = createRepository(createStorageService(() => raw));
-    assert(repo.update("tasks", "task-u", { projectId: f.projects.id }).ok);
+    assert((await repo.update("tasks", "task-u", { projectId: f.projects.id })).ok);
     raw.resetSetCalls();
     const before = raw.snapshot();
-    const bad = repo.update("tasks", "task-u", { projectId: "gone" });
+    const bad = await repo.update("tasks", "task-u", { projectId: "gone" });
     assert(!bad.ok && bad.error.details.errors.some((e) => e.code === VALIDATION_ERROR_CODES.REFERENCE_NOT_FOUND));
     assertEqual(raw.setCalls, 0);
     assertDeepEqual(raw.snapshot(), before);
