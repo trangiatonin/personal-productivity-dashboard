@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "scripts": {
+    "test:db": "supabase test db && node --test supabase/tests/concurrency.test.mjs supabase/tests/auth-deletion.test.mjs",
+    "test:db:sql": "supabase test db",
+    "test:db:concurrency": "node --test supabase/tests/concurrency.test.mjs",
+    "test:db:auth": "node --test supabase/tests/auth-deletion.test.mjs",
+    "test:db:native": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File supabase/tests/run-native-postgres.ps1"
+  },
+  "devDependencies": {
+    "pg": "^8.23.1",
+    "supabase": "3.5.0"
+  },
+  "type": "module"
+}
