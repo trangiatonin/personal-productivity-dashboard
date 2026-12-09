@@ -1,6 +1,6 @@
 # Local Supabase database
 
-The first schema migration remains unchanged. `20261208000001_harden_collection_integrity.sql` is the upgrade-safe integrity migration. Because the current checkout cannot prove whether the untracked `00001` was applied to a persistent database, `20261208000002_serialize_task_cycles_and_freeze_identity.sql` carries the trigger corrections forward for databases that already recorded `00001`. Keep migration timestamps and history; do not rewrite the original migration. Apply all migrations to a new local database in timestamp order. Nothing here links to or updates a hosted Supabase project.
+The first schema migration remains unchanged. `20261208000001_harden_collection_integrity.sql` is the upgrade-safe integrity migration. Git cannot prove whether `00001` was applied to a persistent database before this commit, so `20261208000002_serialize_task_cycles_and_freeze_identity.sql` carries the trigger corrections forward for databases that already recorded `00001`. Keep migration timestamps and history; do not rewrite the original migration. Apply all migrations to a new local database in timestamp order. Nothing here links to or updates a hosted Supabase project.
 
 ## Requirements
 
