@@ -229,27 +229,32 @@ grant execute on function private.is_trimmed_js_string(text) to authenticated, s
 do $$
 declare legacy_count bigint;
 begin
-  select count(*) into legacy_count from (
-    select id from public.projects where id_is_number and not private.is_canonical_js_number_id(id)
-    union all select id from public.goals where id_is_number and not private.is_canonical_js_number_id(id)
-    union all select id from public.tasks where id_is_number and not private.is_canonical_js_number_id(id)
-    union all select id from public.habits where id_is_number and not private.is_canonical_js_number_id(id)
-    union all select id from public.notes where id_is_number and not private.is_canonical_js_number_id(id)
-    union all select id from public.finance where id_is_number and not private.is_canonical_js_number_id(id)
-  ) invalid_ids;
-  raise notice 'Legacy preflight [numeric_id_noncanonical across six collections]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.projects where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [projects.numeric_id_noncanonical]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.goals where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [goals.numeric_id_noncanonical]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.tasks where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [tasks.numeric_id_noncanonical]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.habits where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [habits.numeric_id_noncanonical]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.notes where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [notes.numeric_id_noncanonical]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.finance where id_is_number and not private.is_canonical_js_number_id(id);
+  raise notice 'Legacy preflight [finance.numeric_id_noncanonical]: % row(s)', legacy_count;
 
   select count(*) into legacy_count from public.notes where not private.is_valid_note_tags(tags);
   raise notice 'Legacy preflight [notes.tags invalid or blank]: % row(s)', legacy_count;
 
-  select count(*) into legacy_count from (
-    select name as value from public.projects where not private.is_nonblank_js_string(name)
-    union all select title from public.goals where not private.is_nonblank_js_string(title)
-    union all select title from public.tasks where not private.is_nonblank_js_string(title)
-    union all select name from public.habits where not private.is_nonblank_js_string(name)
-    union all select currency from public.finance where not private.is_trimmed_js_string(currency)
-  ) invalid_text;
-  raise notice 'Legacy preflight [blank or untrimmed text fields]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.projects where not private.is_nonblank_js_string(name);
+  raise notice 'Legacy preflight [projects.name_blank]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.goals where not private.is_nonblank_js_string(title);
+  raise notice 'Legacy preflight [goals.title_blank]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.tasks where not private.is_nonblank_js_string(title);
+  raise notice 'Legacy preflight [tasks.title_blank]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.habits where not private.is_nonblank_js_string(name);
+  raise notice 'Legacy preflight [habits.name_blank]: % row(s)', legacy_count;
+  select count(*) into legacy_count from public.finance where not private.is_trimmed_js_string(currency);
+  raise notice 'Legacy preflight [finance.currency_untrimmed]: % row(s)', legacy_count;
 
   with recursive walk(user_id, start_id, start_is_number, ancestor_id, ancestor_is_number) as (
     select user_id, id, id_is_number, parent_task_id, parent_task_id_is_number
