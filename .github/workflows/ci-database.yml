@@ -23,10 +23,10 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Check out tested commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24 with npm cache
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -192,7 +192,7 @@ jobs:
 
       - name: Upload reviewed native evidence
         if: always() && steps.native_evidence.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: env-06-2-native-evidence-${{ github.run_id }}
           path: ${{ runner.temp }}/ci-evidence/native.md
@@ -207,10 +207,10 @@ jobs:
       SUPABASE_ACCESS_TOKEN: ''
     steps:
       - name: Check out tested commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24 with npm cache
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -388,7 +388,7 @@ jobs:
 
       - name: Upload reviewed local Supabase evidence
         if: always() && steps.local_evidence.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: env-06-2-supabase-evidence-${{ github.run_id }}
           path: ${{ runner.temp }}/ci-evidence/supabase-local.md
