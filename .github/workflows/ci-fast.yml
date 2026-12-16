@@ -68,7 +68,7 @@ jobs:
           {
             echo '## Fast CI results'
             echo
-            echo "- Commit: `$GITHUB_SHA`"
+            echo "- Commit: $GITHUB_SHA"
             echo "- Runtime: Ubuntu 24.04, Node $runtime_node, npm $runtime_npm"
             echo "- JavaScript regression tests: ${JS_RESULT:-NOT RUN}"
             echo "- Database safety unit tests: ${SAFETY_RESULT:-NOT RUN}"

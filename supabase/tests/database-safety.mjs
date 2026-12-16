@@ -109,7 +109,7 @@ export async function verifyPostgresIdentity(client, target) {
   const hostLoopback = LOOPBACK.has(serverAddress) && serverAddress === target.host;
   const approvedLocalContainer = target.mode === "local-supabase" && isPrivateIpv4(serverAddress);
   if (!hostLoopback && !approvedLocalContainer) {
-    throw new Error("Connected PostgreSQL server address is not the approved loopback endpoint.");
+    throw new Error(`Connected PostgreSQL server address '${serverAddress || "(unknown)"}' is not the approved loopback endpoint or private local test-container address.`);
   }
   if (identity.server_version_num < 170000 || identity.server_version_num >= 180000) {
     throw new Error("Database tests require PostgreSQL 17; connected server version is outside major version 17.");

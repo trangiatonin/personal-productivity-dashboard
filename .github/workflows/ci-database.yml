@@ -45,13 +45,23 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get update
           sudo apt-get install --yes postgresql-17 postgresql-client-17
+          pg_port="$(sudo pg_lsclusters --no-header | awk '$1 == "17" && $2 == "main" { print $3 }')"
+          if [[ -z "$pg_port" ]]; then
+            sudo pg_createcluster 17 main
+            pg_port="$(sudo pg_lsclusters --no-header | awk '$1 == "17" && $2 == "main" { print $3 }')"
+          fi
+          if [[ -z "$pg_port" ]]; then
+            echo 'PostgreSQL 17 cluster creation did not produce a cluster port.' >&2
+            exit 1
+          fi
           if ! sudo pg_ctlcluster 17 main status >/dev/null 2>&1; then
             sudo pg_ctlcluster 17 main start
           fi
           sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --dbname=postgres \
-            --command="ALTER SYSTEM SET listen_addresses = '127.0.0.1';"
+            --port="$pg_port" --command="ALTER SYSTEM SET listen_addresses = '127.0.0.1';"
           sudo pg_ctlcluster 17 main restart
-          listen_addresses="$(sudo -u postgres psql --no-psqlrc --tuples-only --no-align --dbname=postgres --command='SHOW listen_addresses;')"
+          listen_addresses="$(sudo -u postgres psql --no-psqlrc --tuples-only --no-align --dbname=postgres \
+            --port="$pg_port" --command='SHOW listen_addresses;')"
           if [[ "$listen_addresses" != '127.0.0.1' ]]; then
             echo "PostgreSQL must bind only 127.0.0.1; observed '$listen_addresses'." >&2
             exit 1
@@ -59,16 +69,18 @@ jobs:
           pg_password="$(openssl rand -hex 32)"
           echo "::add-mask::$pg_password"
           sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --dbname=postgres \
-            --command="ALTER ROLE postgres WITH PASSWORD '$pg_password';"
-          pg_url="postgresql://postgres:${pg_password}@127.0.0.1:5432/postgres"
+            --port="$pg_port" --command="ALTER ROLE postgres WITH PASSWORD '$pg_password';"
+          pg_url="postgresql://postgres:${pg_password}@127.0.0.1:${pg_port}/postgres"
           echo "::add-mask::$pg_url"
           printf 'PPD_PG_URL=%s\n' "$pg_url" >> "$GITHUB_ENV"
+          printf 'PPD_PG_SERVER_PORT=%s\n' "$pg_port" >> "$GITHUB_ENV"
           server_version="$(psql --no-psqlrc --tuples-only --no-align "$pg_url" --command='SHOW server_version_num;')"
           if [[ "$server_version" != 17* ]]; then
             echo "Expected PostgreSQL 17; observed server_version_num=$server_version." >&2
             exit 1
           fi
-          echo "PostgreSQL runtime: major 17, server_version_num=$server_version, listen_addresses=$listen_addresses."
+          printf 'PPD_PG_SERVER_VERSION=%s\n' "$server_version" >> "$GITHUB_ENV"
+          echo "PostgreSQL runtime: major 17, server_version_num=$server_version, listen_addresses=$listen_addresses, port=$pg_port."
 
       - name: Run fresh, legacy, and native concurrency scenarios
         id: native
@@ -155,7 +167,7 @@ jobs:
             '# PostgreSQL 17 native CI evidence',
             '',
             `- Commit: ${process.env.GITHUB_SHA}`,
-            `- Runtime: Ubuntu 24.04; Node ${process.version}; PostgreSQL 17; loopback 127.0.0.1 only`,
+            `- Runtime: Ubuntu 24.04; Node ${process.version}; PostgreSQL 17 server_version_num ${process.env.PPD_PG_SERVER_VERSION ?? 'NOT OBSERVED'}; loopback 127.0.0.1 only on port ${process.env.PPD_PG_SERVER_PORT ?? 'NOT OBSERVED'}`,
             `- Native fresh/legacy/concurrency job step: ${get('NATIVE_RESULT')}`,
             `- Native PostgreSQL SQL assertions reported by runtime: ${sqlAssertions}`,
             ...scenarioLines,
