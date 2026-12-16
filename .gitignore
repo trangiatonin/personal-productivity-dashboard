@@ -28,3 +28,6 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# Raw database test evidence is retained in the recovery backup
+/supabase/tests/artifacts/
