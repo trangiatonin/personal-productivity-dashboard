@@ -46,15 +46,18 @@ test("connected PostgreSQL identity must match the approved loopback DB on versi
   const client = (identity) => ({ query: async () => ({ rows: [identity] }) });
   const valid = { database: nativeName, server_addr: "127.0.0.1", server_port: 5432, server_version_num: 170000 };
   assert.deepEqual(await verifyPostgresIdentity(client(valid), target), valid);
+  const inetLoopback = { ...valid, server_addr: "127.0.0.1/32" };
+  assert.deepEqual(await verifyPostgresIdentity(client(inetLoopback), target), inetLoopback);
+  await assert.rejects(verifyPostgresIdentity(client({ ...valid, server_addr: "127.0.0.1/31" }), target), /loopback/);
   await assert.rejects(verifyPostgresIdentity(client({ ...valid, database: "postgres" }), target), /database name/);
   await assert.rejects(verifyPostgresIdentity(client({ ...valid, server_addr: "203.0.113.4" }), target), /loopback/);
   await assert.rejects(verifyPostgresIdentity(client({ ...valid, server_version_num: 160000 }), target), /PostgreSQL 17/);
   await assert.rejects(verifyPostgresIdentity(client({ ...valid, server_port: 5433 }), target), /listener port/);
   const localTarget = validateDatabaseTestTarget("postgresql://postgres@127.0.0.1:54322/postgres", localEnv);
   const localIdentity = await verifyPostgresIdentity(
-    client({ ...valid, database: "postgres", server_addr: "172.20.0.3", server_port: 5432 }),
+    client({ ...valid, database: "postgres", server_addr: "172.20.0.3/32", server_port: 5432 }),
     localTarget,
   );
-  assert.equal(localIdentity.server_addr, "172.20.0.3");
+  assert.equal(localIdentity.server_addr, "172.20.0.3/32");
   await assert.rejects(verifyPostgresIdentity(client({ ...valid, database: "postgres", server_addr: "203.0.113.8" }), localTarget), /loopback/);
 });

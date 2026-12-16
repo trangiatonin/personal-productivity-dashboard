@@ -9,7 +9,7 @@ export const LOCAL_SUPABASE = Object.freeze({
 });
 
 function normalizedHost(hostname) {
-  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return hostname.replace(/\/(?:32|128)$/, "").replace(/^\[|\]$/g, "").toLowerCase();
 }
 
 function requireLoopback(hostname, label) {
