@@ -106,7 +106,7 @@ jobs:
             exit 1
           fi
           grep -Fq 'SELF-TEST: injecting a deliberate migration SQL failure' "$failure_log"
-          grep -Fq 'ERROR: division by zero' "$failure_log"
+          grep -Eq '^ERROR:[[:space:]]+division by zero$' "$failure_log"
           created_names="$(sed -n 's/^CREATED scratch database //p' "$failure_log" | sort)"
           dropped_names="$(sed -n 's/^CLEANUP dropped scratch database //p' "$failure_log" | sort)"
           if [[ -z "$created_names" || "$created_names" != "$dropped_names" ]]; then
@@ -151,16 +151,25 @@ jobs:
           const log = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
           const sqlAssertions = [...log.matchAll(/PASS: (\d+) native PostgreSQL assertions/g)].at(-1)?.[1] ?? 'NOT OBSERVED';
           let scenarioLines = ['- A1: NOT RUN', '- A2: NOT RUN'];
+          let scenarioStatuses = new Map();
           const evidencePath = `${process.env.RUNNER_TEMP}/native-concurrency-evidence.jsonl`;
           for (const line of (existsSync(evidencePath) ? readFileSync(evidencePath, 'utf8') : '').split(/\r?\n/)) {
             if (!line) continue;
             try {
               const evidence = JSON.parse(line);
               if (evidence.scenario !== 'SUMMARY' || evidence.event !== 'scenario_status_summary') continue;
-              const byId = new Map(evidence.scenarios.map((item) => [item.id, item.status]));
-              scenarioLines = ['A1', 'A2'].map((id) => `- ${id}: ${byId.get(id) ?? 'NOT RUN'}`);
+              scenarioStatuses = new Map(evidence.scenarios.map((item) => [item.id, item.status]));
+              scenarioLines = ['A1', 'A2'].map((id) => `- ${id}: ${scenarioStatuses.get(id) ?? 'NOT RUN'}`);
             } catch {}
           }
+          const testedRaceFailure = ['A1', 'A2'].some((id) => scenarioStatuses.get(id) === 'FAIL');
+          const scenarioClassification = testedRaceFailure
+            ? 'DATABASE REGRESSION (required race scenario executed and failed its invariant)'
+            : ['A1', 'A2'].some((id) => scenarioStatuses.get(id) === 'INCONCLUSIVE')
+              ? 'INCONCLUSIVE (race scenario could not establish valid evidence)'
+              : scenarioStatuses.has('A1') && scenarioStatuses.has('A2')
+                ? 'PASS'
+                : 'NOT RUN';
           const remainingPath = `${process.env.RUNNER_TEMP}/native-scratch-remaining.txt`;
           const remaining = existsSync(remainingPath) ? readFileSync(remainingPath, 'utf8').trim() : 'NOT VERIFIED';
           const report = [
@@ -171,6 +180,7 @@ jobs:
             `- Native fresh/legacy/concurrency job step: ${get('NATIVE_RESULT')}`,
             `- Native PostgreSQL SQL assertions reported by runtime: ${sqlAssertions}`,
             ...scenarioLines,
+            `- A1/A2 classification: ${scenarioClassification}`,
             `- Failure-injection cleanup step: ${get('FAILURE_RESULT')}`,
             `- Post-run scratch database count: ${remaining} (cleanup step ${get('CLEANUP_RESULT')})`,
             '- Database provenance: PostgreSQL cluster installed and started by this job; PPD_PG_URL is masked and targets 127.0.0.1/postgres.',
@@ -313,6 +323,12 @@ jobs:
             .filter((line) => /^(?:not )?ok\s+\d+(?:\s+-|\s|$)/.test(line));
           const passedSqlAssertions = assertionLines.filter((line) => /^ok\s+\d+/.test(line)).length;
           const failedSqlAssertions = assertionLines.filter((line) => /^not ok\s+\d+/.test(line)).length;
+          const pgTapSummary = runtimeLog.match(/Files=\d+,\s*Tests=(\d+)/);
+          const pgTapCount = pgTapSummary?.[1] ?? String(passedSqlAssertions + failedSqlAssertions);
+          const pgTapResult = runtimeLog.match(/Result:\s*(PASS|FAIL)/)?.[1] ?? 'NOT OBSERVED';
+          const authDeletionResult = /✔ Supabase Auth admin deletion removes only the selected user's six collections/.test(runtimeLog)
+            ? 'PASS'
+            : /✖ Supabase Auth admin deletion/.test(runtimeLog) ? 'FAIL' : 'NOT OBSERVED';
           const applied = runtimeLog.match(/APPLIED MIGRATIONS \((\d+), checkout timestamp order\): ([^\r\n]+)/);
           const databaseIdentity = runtimeLog.match(/DATABASE IDENTITY: database=postgres server=([^\s]+) server_version_num=(\d+)/);
           const lines = [
@@ -327,8 +343,8 @@ jobs:
             `- Fresh stack startup: ${get('START_RESULT')}`,
             `- Local reset and ` + '`supabase migration list`' + `: ${get('MIGRATIONS_RESULT')}`,
             `- Applied checkout migrations verified before tests: ${applied ? `${applied[1]} (${applied[2]})` : 'NOT OBSERVED'}`,
-            `- Real pgTAP assertions observed: ${passedSqlAssertions + failedSqlAssertions} (passed ${passedSqlAssertions}, failed ${failedSqlAssertions})`,
-            `- Auth deletion and concurrency integration step: ${get('TEST_RESULT')}`,
+            `- Real pgTAP assertions observed: ${pgTapCount} (suite result ${pgTapResult})`,
+            `- Auth deletion test: ${authDeletionResult}; combined Auth/concurrency integration step: ${get('TEST_RESULT')}`,
             `- Local stack shutdown: ${get('STOP_RESULT')}`,
           ];
 
@@ -347,6 +363,16 @@ jobs:
             const scenario = scenarios?.find((item) => item.id === id);
             lines.push(`- ${id}: ${scenario?.status ?? 'NOT RUN'}`);
           }
+          const testedRaceFailure = ['A1', 'A2'].some((id) => scenarios?.find((item) => item.id === id)?.status === 'FAIL');
+          const scenarioClassification = testedRaceFailure
+            ? 'DATABASE REGRESSION (required race scenario executed and failed its invariant)'
+            : ['A1', 'A2'].some((id) => scenarios?.find((item) => item.id === id)?.status === 'INCONCLUSIVE')
+              ? 'INCONCLUSIVE (race scenario could not establish valid evidence)'
+              : scenarios?.some((item) => item.id === 'A1') && scenarios?.some((item) => item.id === 'A2')
+                ? 'PASS'
+                : 'NOT RUN';
+          lines.push(`- A1/A2 classification: ${scenarioClassification}`);
+          lines.push(`- Real pgTAP suite result: ${pgTapResult}`);
           if (existsSync(evidencePath)) {
             const entries = readFileSync(evidencePath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => {
               try { return JSON.parse(line); } catch { return null; }
