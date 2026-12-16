@@ -41,8 +41,11 @@ create table public.ppd_native_test_results (
 grant select, insert, delete on public.ppd_native_test_results to authenticated;
 grant usage, select on sequence public.ppd_native_test_results_id_seq to authenticated;
 
-create or replace function public.plan(plan_description text)
-returns text language sql as $$ select 'plan: ' || plan_description $$;
+create or replace function public.no_plan()
+returns setof boolean language plpgsql as $$
+begin
+  return;
+end $$;
 
 create or replace function public.ok(condition boolean, description text)
 returns text language plpgsql as $$

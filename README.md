@@ -36,11 +36,18 @@ Mở <http://localhost:8000> trong trình duyệt. Có thể dùng bất kỳ st
 
 ## Automated tests
 
-Từ thư mục gốc chạy:
+Từ thư mục gốc, cài dependencies và chạy JavaScript regression tests:
 
 ```bash
-node --test tests/*.test.js
+npm ci
+npm run test:js
+npm run test:schema:static
+npm run test:db:safety
+npm run check:syntax
+npm run validate:supabase-config
 ```
+
+Database tests hỗ trợ Windows và Ubuntu 24.04 với Node.js 24 và PostgreSQL 17. Native runner cần `psql` trên `PATH`, kết nối literal loopback qua `PPD_PG_URL`, và quyền tạo/xóa database. Runner tạo hai scratch database riêng cho migration mới và legacy upgrade rồi chỉ xóa database do lượt chạy đó tạo. Không cần Docker cho native tests. Điều kiện và hướng dẫn test Supabase Auth/pgTAP nằm trong [supabase/README.md](supabase/README.md).
 
 ## Dữ liệu và sao lưu
 

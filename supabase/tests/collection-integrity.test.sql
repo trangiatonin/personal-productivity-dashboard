@@ -1,5 +1,5 @@
 begin;
-select plan('no_plan');
+select * from no_plan();
 
 select ok(not has_schema_privilege('anon', 'private', 'USAGE'), 'anon cannot access the private function schema');
 select ok(has_schema_privilege('authenticated', 'private', 'USAGE'), 'authenticated has private schema usage for safe checks');

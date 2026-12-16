@@ -1,0 +1,108 @@
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import {
+  LOCAL_SUPABASE,
+  validateDatabaseTestTarget,
+  validateLocalSupabaseApiTarget,
+  verifyPostgresIdentity,
+} from "./database-safety.mjs";
+
+const { Client } = pg;
+const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const supabasePackage = JSON.parse(await readFile(resolve(repoRoot, "node_modules/supabase/package.json"), "utf8"));
+const supabaseBin = typeof supabasePackage.bin === "string" ? supabasePackage.bin : supabasePackage.bin?.supabase;
+if (!supabaseBin) throw new Error("Installed Supabase package does not expose its CLI entry point.");
+const supabaseCli = resolve(repoRoot, "node_modules/supabase", supabaseBin);
+
+function run(command, commandArgs, env, label) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(command, commandArgs, { cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+    child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+    child.once("error", rejectPromise);
+    child.once("close", (code, signal) => {
+      console.log(`EXIT CODE: ${code ?? `signal ${signal}`} (${label})`);
+      resolvePromise(code ?? 1);
+    });
+  });
+}
+
+function parseStatusEnv(output) {
+  const values = new Map();
+  for (const line of output.split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)\s*$/);
+    if (!match) continue;
+    let value = match[2].trim();
+    if (value.startsWith('"') && value.endsWith('"')) {
+      try { value = JSON.parse(value); } catch { value = value.slice(1, -1); }
+    } else if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1);
+    }
+    values.set(match[1], value);
+  }
+  return values;
+}
+
+async function main() {
+  console.log("COMMAND: supabase status --output env (local project; output captured without logging keys)");
+  const status = await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [supabaseCli, "--workdir", repoRoot, "status", "--output", "env"], {
+      cwd: repoRoot,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on("data", () => {});
+    child.once("error", rejectPromise);
+    child.once("close", (code, signal) => {
+      console.log(`EXIT CODE: ${code ?? `signal ${signal}`} (local Supabase status)`);
+      if (code !== 0) rejectPromise(new Error("Supabase local status failed; no tests were started."));
+      else resolvePromise(stdout);
+    });
+  });
+
+  const values = parseStatusEnv(status);
+  const apiUrl = values.get("API_URL");
+  const databaseUrl = values.get("DB_URL");
+  const serviceKey = values.get("SERVICE_ROLE_KEY");
+  if (!apiUrl || !databaseUrl || !serviceKey) {
+    throw new Error("Local Supabase status did not provide API_URL, DB_URL, and SERVICE_ROLE_KEY.");
+  }
+
+  const env = {
+    ...process.env,
+    SUPABASE_URL: apiUrl,
+    SUPABASE_DB_URL: databaseUrl,
+    SUPABASE_SERVICE_ROLE_KEY: serviceKey,
+    PPD_TEST_ENV: "local-supabase",
+    PPD_TEST_DATABASE_NAME: LOCAL_SUPABASE.database,
+    PPD_ALLOW_LOCAL_SUPABASE_TESTS: "1",
+    PPD_LOCAL_SUPABASE_PROJECT_ID: LOCAL_SUPABASE.projectId,
+  };
+  const apiTarget = validateLocalSupabaseApiTarget(apiUrl, env);
+  const databaseTarget = validateDatabaseTestTarget(databaseUrl, env);
+  console.log(`APPROVED LOCAL TARGET: project=${LOCAL_SUPABASE.projectId} api=127.0.0.1:${apiTarget.port} database=${databaseTarget.database} port=${databaseTarget.port}`);
+
+  const db = new Client({ connectionString: databaseUrl, application_name: "ppd-env061-local-preflight" });
+  try {
+    await db.connect();
+    const identity = await verifyPostgresIdentity(db, databaseTarget);
+    console.log(`DATABASE IDENTITY: database=${identity.database} server=${identity.server_addr}:${identity.server_port} server_version_num=${identity.server_version_num}`);
+  } finally {
+    await db.end().catch(() => {});
+  }
+
+  const sqlCode = await run(process.execPath, [supabaseCli, "--workdir", repoRoot, "test", "db", "supabase/tests/collection-integrity.test.sql"], env, "real pgTAP suite, explicit SQL path");
+  if (sqlCode !== 0) throw new Error(`Real pgTAP suite failed with exit code ${sqlCode}; integration tests were not started.`);
+  const integrationCode = await run(process.execPath, ["--test", "supabase/tests/concurrency.test.mjs", "supabase/tests/auth-deletion.test.mjs"], env, "local Auth and concurrency integration tests");
+  if (integrationCode !== 0) throw new Error(`Auth/concurrency integration tests failed with exit code ${integrationCode}.`);
+}
+
+main().catch((error) => {
+  console.error(`FAIL: ${error.stack ?? error.message}`);
+  process.exitCode = 1;
+});

@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import pg from "pg";
+import { validateDatabaseTestTarget, verifyPostgresIdentity } from "./database-safety.mjs";
 
 const { Client } = pg;
 const connectionString = process.env.SUPABASE_DB_URL;
@@ -57,16 +58,17 @@ function requireInvariant(condition, message, details = {}) {
 
 function safeConnectionTarget() {
   requireEvidence(Boolean(connectionString), "SUPABASE_DB_URL is not set");
-  const parsed = new URL(connectionString);
-  requireEvidence(
-    ["127.0.0.1", "localhost", "[::1]", "::1"].includes(parsed.hostname),
-    "Refusing a non-loopback PostgreSQL endpoint",
-    { host: parsed.hostname },
-  );
+  let parsed;
+  try {
+    parsed = validateDatabaseTestTarget(connectionString);
+  } catch (error) {
+    throw new ScenarioIssue("INCONCLUSIVE", `Refusing an unverified test database: ${error.message}`);
+  }
   return {
-    host: parsed.hostname,
-    port: parsed.port || "5432",
-    database: decodeURIComponent(parsed.pathname.slice(1)),
+    host: parsed.host,
+    port: parsed.port,
+    database: parsed.database,
+    mode: parsed.mode,
   };
 }
 
@@ -144,11 +146,20 @@ async function openScenario(scenario) {
     }
     await observer.query("set statement_timeout = '5000ms'");
     const identity = await observer.query(
-      "select current_database() as database, current_user as user_name, inet_server_addr()::text as server_addr, inet_server_port() as server_port, version() as version, pg_postmaster_start_time()::text as postmaster_start",
+      "select current_database() as database, current_user as user_name, inet_server_addr()::text as server_addr, inet_server_port() as server_port, current_setting('server_version_num')::integer as server_version_num, version() as version, pg_postmaster_start_time()::text as postmaster_start",
     );
     const row = identity.rows[0];
     const serverAddress = row.server_addr?.split("/")[0];
-    requireEvidence(serverAddress === "127.0.0.1" || serverAddress === "::1", "Connected PostgreSQL server is not loopback", row);
+    try {
+      await verifyPostgresIdentity(observer, target);
+    } catch (error) {
+      throw new ScenarioIssue("INCONCLUSIVE", `Connected PostgreSQL identity could not be verified: ${error.message}`, row);
+    }
+    requireEvidence(
+      serverAddress === target.host || (target.mode === "local-supabase" && /^10\.|^192\.168\.|^172\.(?:1[6-9]|2\d|3[01])\./.test(serverAddress ?? "")),
+      "Connected PostgreSQL server is not the approved loopback or local test-container address",
+      row,
+    );
     requireEvidence(row.database === target.database, "Connected database does not match SUPABASE_DB_URL", {
       expected_database: target.database,
       observed_database: row.database,

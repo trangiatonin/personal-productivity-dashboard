@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
+import {
+  validateDatabaseTestTarget,
+  validateLocalSupabaseApiTarget,
+  verifyPostgresIdentity,
+} from "./database-safety.mjs";
 
 const { Client } = pg;
 
@@ -34,13 +39,20 @@ test("Supabase Auth admin deletion removes only the selected user's six collecti
   const connectionString = process.env.SUPABASE_DB_URL;
   assert.ok(baseUrl && serviceKey && connectionString, "Set SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_DB_URL from local Supabase CLI output");
 
+  const apiTarget = validateLocalSupabaseApiTarget(baseUrl);
+  const databaseTarget = validateDatabaseTestTarget(connectionString);
+  assert.equal(apiTarget.port, "54321", "Auth API must use the configured local Supabase port");
+
   const suffix = randomUUID();
-  const userA = await createUser(baseUrl, serviceKey, `${suffix}-a@example.invalid`);
-  const userB = await createUser(baseUrl, serviceKey, `${suffix}-b@example.invalid`);
   const db = new Client({ connectionString, application_name: "ppd-451-auth-deletion-test" });
   await db.connect();
+  let userA;
+  let userB;
 
   try {
+    await verifyPostgresIdentity(db, databaseTarget);
+    userA = await createUser(baseUrl, serviceKey, `${suffix}-a@example.invalid`);
+    userB = await createUser(baseUrl, serviceKey, `${suffix}-b@example.invalid`);
     for (const [userId, suffixLetter] of [[userA, "a"], [userB, "b"]]) {
       const projectId = `project-${suffixLetter}`;
       const goalId = `goal-${suffixLetter}`;
@@ -82,8 +94,8 @@ test("Supabase Auth admin deletion removes only the selected user's six collecti
     const { rows } = await db.query("select count(*)::integer as count from auth.users where id = $1", [userA]);
     assert.equal(rows[0].count, 0, "Auth user row was deleted");
   } finally {
-    await deleteUser(baseUrl, serviceKey, userA).catch(() => {});
-    await deleteUser(baseUrl, serviceKey, userB).catch(() => {});
+    if (userA) await deleteUser(baseUrl, serviceKey, userA).catch(() => {});
+    if (userB) await deleteUser(baseUrl, serviceKey, userB).catch(() => {});
     await db.end();
   }
 });

@@ -1,76 +1,73 @@
-# Local Supabase database
+# Local Supabase database and tests
 
-The first schema migration remains unchanged. `20261208000001_harden_collection_integrity.sql` is the upgrade-safe integrity migration. Git cannot prove whether `00001` was applied to a persistent database before this commit, so `20261208000002_serialize_task_cycles_and_freeze_identity.sql` carries the trigger corrections forward for databases that already recorded `00001`. Keep migration timestamps and history; do not rewrite the original migration. Apply all migrations to a new local database in timestamp order. Nothing here links to or updates a hosted Supabase project.
+The migrations remain unchanged. The native runner applies every migration in timestamp order to separate, per-run scratch databases for the fresh and legacy-upgrade paths. It drops only databases that it created, including after a migration failure. Nothing in these instructions links to a hosted project or applies a remote migration.
 
-## Requirements
+## Supported environments
 
-- Node.js 20 or later and npm
-- Docker Desktop with the WSL 2 backend on Windows
-- A reboot after enabling WSL 2 or Virtual Machine Platform, if Windows requests it
+- Windows or Ubuntu 24.04
+- Node.js 24 and npm
+- PostgreSQL 17 for database runtime tests
+- `psql` available by command name on `PATH`; no executable path is hardcoded
 
-The Supabase CLI is a project dev dependency. From the repository root, start only the database, Auth, API gateway, and PostgREST services needed for these tests:
+The native tests do not need Docker. The optional real Supabase Auth and pgTAP integration uses a dedicated local Supabase stack with `project_id` set to `personal-productivity-dashboard-test`, API port `54321`, and database port `54322`. The database name is `postgres` inside that isolated local stack. Never use `--remote` or hosted credentials.
 
-```powershell
-npx.cmd supabase start -x studio,realtime,storage-api,imgproxy,postgres-meta,edge-runtime,logflare,vector,mailpit,supavisor
+## Install and non-database checks
+
+From the repository root:
+
+```sh
+npm ci
+npm run test:js
+npm run test:schema:static
+npm run test:db:safety
+npm run check:syntax
+npm run validate:supabase-config
 ```
 
-Apply migrations to the local database in order:
+Config validation runs the pinned Supabase CLI 3.5.0. It supplies non-secret test placeholders only inside the child process; values are not added to source or printed. Database seeds are disabled because this repository has no seed file or seed dependency.
+
+## Native PostgreSQL runtime
+
+Point `PPD_PG_URL` at the local administrative database named `postgres`. Use literal host loopback (`127.0.0.1` or `::1`), PostgreSQL 17, and a role allowed to create and drop databases. The runner also checks the server's reported address, database identity, version, and port. `localhost` and remote addresses are rejected.
+
+PowerShell:
 
 ```powershell
-npx.cmd supabase db reset
-```
-
-`db reset` resets the local Supabase database and reapplies the migrations. Keep local test data out of that database before running it. The commands above use the local project only; do not add `--remote`.
-
-To stop the local stack and keep its local database volume:
-
-```powershell
-npx.cmd supabase stop
-```
-
-## Tests
-
-Run the repeatable database tests against the local stack:
-
-```powershell
-$status = npx.cmd supabase status -o env | ConvertFrom-StringData
-$env:SUPABASE_URL = $status.API_URL.Trim('"')
-$env:SUPABASE_SERVICE_ROLE_KEY = $status.SERVICE_ROLE_KEY.Trim('"')
-$env:SUPABASE_DB_URL = $status.DB_URL.Trim('"')
-npm.cmd run test:db
-```
-
-The CLI status values stay in the current PowerShell process; do not paste them into source files or logs. The test command runs the SQL pgTAP suite, concurrent transaction tests, and an Auth Admin API account deletion test. The concurrency tests require two independent PostgreSQL connections. The Auth test uses a local-only service-role key and never stores it in the repository.
-
-## Portable PostgreSQL fallback
-
-If Docker Desktop cannot start, use the official PostgreSQL 18.7 installation. The EDB “Windows x64 binaries” ZIP contains client binaries but omits `share\postgres.bki`, so it cannot initialize a server cluster on its own. Set `PPD_PG_BIN` to the installed `bin` directory and initialize a UTF-8, loopback-only test instance once:
-
-```powershell
-$env:PPD_PG_BIN = 'C:\Program Files\PostgreSQL\18\bin'
-$env:PPD_PG_PORT = '55433'
-$pgData = "$env:LOCALAPPDATA\Programs\PPD-PostgreSQL-18.7\data-native-utf8"
-New-Item -ItemType Directory -Path $pgData
-& "$env:PPD_PG_BIN\initdb.exe" -D $pgData -U postgres --auth-local=trust --auth-host=trust --no-instructions --locale=C --encoding=UTF8
-& "$env:PPD_PG_BIN\pg_ctl.exe" -D $pgData -l "$env:LOCALAPPDATA\Programs\PPD-PostgreSQL-18.7\postgres-native-utf8.log" -o "-h 127.0.0.1 -p 55433" start
+$env:PPD_PG_URL = 'postgresql://postgres@127.0.0.1:5432/postgres'
 npm.cmd run test:db:native
 ```
 
-The runner creates a uniquely named local test database for each run and retains it for inspection; it does not drop databases or data. Stop the instance when finished:
+Bash:
 
-```powershell
-& "$env:PPD_PG_BIN\pg_ctl.exe" -D "$env:LOCALAPPDATA\Programs\PPD-PostgreSQL-18.7\data-native-utf8" stop
+```sh
+export PPD_PG_URL='postgresql://postgres@127.0.0.1:5432/postgres'
+npm run test:db:native
 ```
 
-This fallback executes both a fresh migration path and an upgrade path that inserts legacy rows after `00000` and before `00001`, then runs RLS/trigger/concurrency SQL on real PostgreSQL. Its local `auth.uid()` shim simulates JWT claims for policy tests; it does not provide Supabase Auth, PostgREST, or the Auth Admin API, so those integration checks still require Docker Desktop.
+Supply a password through the environment URL only when the local server requires one. Runner output never includes the URL or password. It discovers every timestamped migration, creates two uniquely named scratch databases, fails immediately on a nonzero `psql` exit, and cleans up only those newly created databases. It runs the fresh migration suite, the legacy upgrade fixtures/assertions, and concurrency regressions.
 
-The existing browser-independent application tests remain:
+To exercise the failure path deliberately, run `node supabase/tests/run-native-postgres.mjs --self-test-migration-failure`. This command is expected to exit nonzero after a deliberate SQL error and report cleanup of its scratch databases. The automated `native-postgres-runner-core.test.mjs` also checks fail-fast behavior, pre-existing database refusal, and cleanup ownership without requiring a server.
 
-```powershell
-node --test tests/*.test.js
-node supabase/tests/schema-static-test.mjs
-git diff --check
+The native harness implements only the pgTAP calls used by the SQL suite (`no_plan`, `ok`, `is`, `lives_ok`, `throws_ok`, and `finish`). Its output is labeled as **native shim** evidence; it is not a real pgTAP run and does not provide Supabase Auth or PostgREST.
+
+## Optional real Supabase Auth and pgTAP
+
+Start the dedicated local stack only when these integrations are needed. Docker is required for this optional path, but not for the native runner:
+
+```sh
+npx supabase start -x studio,realtime,storage-api,imgproxy,postgres-meta,edge-runtime,logflare,vector,mailpit,supavisor
+npx supabase db reset
+npm run test:db
+npx supabase stop
 ```
+
+`test:db` reads local `supabase status --output env` into memory, does not print its service-role key, and verifies the API URL, database URL, explicit local-test opt-in, test project ID, database name, actual PostgreSQL address, and major version before tests start. The integration command uses no cloud credentials. Its SQL call passes exactly `supabase/tests/collection-integrity.test.sql` to `supabase test db`, so fixtures and the native shim are outside pgTAP discovery. This is the **real pgTAP** result. Auth and concurrency tests run only after that command succeeds.
+
+The local Auth endpoint must be literal loopback on port `54321`; the database endpoint must be literal loopback on `54322` and database `postgres`. A local Supabase database may report its private container address; the guard accepts only a private IPv4 server address for the explicitly opted-in test project. Native PostgreSQL requires the actual server address to match its loopback endpoint. Concurrency output reports each A1/A2 scenario as `PASS`, `FAIL`, or `INCONCLUSIVE`; the summary fails on either `FAIL` or `INCONCLUSIVE` and must be retained as written.
+
+## Migration and schema checks
+
+`npm run test:schema:static` discovers all `.sql` migration files, validates timestamp naming and unique ordering, and reads every migration. A newly added migration is included automatically; malformed filenames or duplicate timestamps fail the test. The existing security checks cover ownership RLS, private helpers, Auth cleanup, note-link validation, and task-cycle locking. The pgTAP suite currently contains 101 assertion calls; a static inventory check fails if that count decreases.
 
 ## Integrity rules
 
@@ -82,7 +79,6 @@ git diff --check
 - Note tags must be strings with non-whitespace content; empty arrays are allowed.
 - The corrective migration prints a data-only legacy preflight count for noncanonical numeric IDs, invalid note tags, blank/untrimmed text, task cycles, and dangling note targets. It adds affected CHECK constraints `NOT VALID`, which still reject new invalid inserts/updates, then validates each constraint when existing rows allow it. Unvalidated constraints are reported as `NOT VALID`; they are not a data-cleanup queue and the migration does not rewrite IDs, tags, text, or links.
 - Review legacy rows using the preflight categories and agree on an explicit, user-approved repair for each record. Numeric aliases such as `1.0` and `-0` require typed-ID collision checks before any manual change. Do not bulk-normalize IDs, remove tags, or delete/break task/note relations. Re-run the preflight and validate remaining constraints only after the owner confirms the remediation.
-- Run `npm run test:db:native` against a loopback-only PostgreSQL 17+ instance to exercise both fresh and legacy-upgrade paths. The upgrade test verifies preservation of `1.0`, `-0`, empty tags, Unicode whitespace, a task cycle, and a dangling note; it also checks that invalid new rows are rejected and eligible checks validate. For cycle-focused tests, run `psql -v ON_ERROR_STOP=1 -f supabase/tests/collection-integrity.test.sql <local-db-url>` after applying migrations and the local auth shim. The native concurrency test uses independent connections; `npm run test:db:concurrency` is also available against `SUPABASE_DB_URL`.
 - PostgreSQL `timestamptz` preserves at most six fractional digits. The application validator still accepts up to nine digits, so sub-microsecond precision is not preserved by the database and is not equivalent after a round trip. Calendar-only fields remain SQL `date`.
 - Finance `categoryId` has no target collection in the approved schema and remains a typed nullable identifier without a fabricated FK. Habit nested objects remain JSONB because their detailed schema is unspecified.
 

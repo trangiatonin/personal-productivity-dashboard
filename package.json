@@ -1,11 +1,16 @@
 {
   "private": true,
   "scripts": {
-    "test:db": "supabase test db && node --test supabase/tests/concurrency.test.mjs supabase/tests/auth-deletion.test.mjs",
-    "test:db:sql": "supabase test db",
+    "test:js": "node --test tests/*.test.js",
+    "test:schema:static": "node supabase/tests/schema-static-test.mjs",
+    "test:db:safety": "node --test supabase/tests/database-safety.test.mjs supabase/tests/native-postgres-runner-core.test.mjs",
+    "test:db": "node supabase/tests/run-local-supabase-tests.mjs",
+    "test:db:sql": "supabase test db supabase/tests/collection-integrity.test.sql",
     "test:db:concurrency": "node --test supabase/tests/concurrency.test.mjs",
     "test:db:auth": "node --test supabase/tests/auth-deletion.test.mjs",
-    "test:db:native": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File supabase/tests/run-native-postgres.ps1"
+    "test:db:native": "node supabase/tests/run-native-postgres.mjs",
+    "check:syntax": "node supabase/tests/syntax-check.mjs",
+    "validate:supabase-config": "node supabase/tests/validate-supabase-config.mjs"
   },
   "devDependencies": {
     "pg": "^8.23.1",
