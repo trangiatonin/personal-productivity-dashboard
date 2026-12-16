@@ -1,0 +1,78 @@
+name: CI Fast
+
+on:
+  push:
+    branches:
+      - feature/env-06.1-test-harness
+  pull_request:
+    branches:
+      - feature/env-06.1-test-harness
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-fast-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: Fast regression and static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: JavaScript regression tests
+        id: js
+        run: npm run test:js
+
+      - name: Database safety unit tests
+        id: safety
+        run: npm run test:db:safety
+
+      - name: Schema static tests
+        id: schema
+        run: npm run test:schema:static
+
+      - name: JavaScript syntax validation
+        id: syntax
+        run: npm run check:syntax
+
+      - name: Supabase config validation
+        id: config
+        run: npm run validate:supabase-config
+
+      - name: Report check conclusions
+        if: always()
+        env:
+          JS_RESULT: ${{ steps.js.outcome }}
+          SAFETY_RESULT: ${{ steps.safety.outcome }}
+          SCHEMA_RESULT: ${{ steps.schema.outcome }}
+          SYNTAX_RESULT: ${{ steps.syntax.outcome }}
+          CONFIG_RESULT: ${{ steps.config.outcome }}
+        run: |
+          runtime_node="$(node --version 2>/dev/null || echo 'NOT AVAILABLE')"
+          runtime_npm="$(npm --version 2>/dev/null || echo 'NOT AVAILABLE')"
+          {
+            echo '## Fast CI results'
+            echo
+            echo "- Commit: `$GITHUB_SHA`"
+            echo "- Runtime: Ubuntu 24.04, Node $runtime_node, npm $runtime_npm"
+            echo "- JavaScript regression tests: ${JS_RESULT:-NOT RUN}"
+            echo "- Database safety unit tests: ${SAFETY_RESULT:-NOT RUN}"
+            echo "- Schema static tests: ${SCHEMA_RESULT:-NOT RUN}"
+            echo "- Syntax validation: ${SYNTAX_RESULT:-NOT RUN}"
+            echo "- Supabase config validation: ${CONFIG_RESULT:-NOT RUN}"
+          } >> "$GITHUB_STEP_SUMMARY"

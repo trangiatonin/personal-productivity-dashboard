@@ -1,0 +1,358 @@
+name: CI Database Runtime
+
+on:
+  push:
+    branches:
+      - feature/env-06.1-test-harness
+  pull_request:
+    branches:
+      - feature/env-06.1-test-harness
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-database-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres-native:
+    name: PostgreSQL 17 native migrations and concurrency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Install PostgreSQL 17 from PGDG
+        id: postgres_setup
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --dearmor --yes -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+          echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-17 postgresql-client-17
+          if ! sudo pg_ctlcluster 17 main status >/dev/null 2>&1; then
+            sudo pg_ctlcluster 17 main start
+          fi
+          sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --dbname=postgres \
+            --command="ALTER SYSTEM SET listen_addresses = '127.0.0.1';"
+          sudo pg_ctlcluster 17 main restart
+          listen_addresses="$(sudo -u postgres psql --no-psqlrc --tuples-only --no-align --dbname=postgres --command='SHOW listen_addresses;')"
+          if [[ "$listen_addresses" != '127.0.0.1' ]]; then
+            echo "PostgreSQL must bind only 127.0.0.1; observed '$listen_addresses'." >&2
+            exit 1
+          fi
+          pg_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$pg_password"
+          sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --dbname=postgres \
+            --command="ALTER ROLE postgres WITH PASSWORD '$pg_password';"
+          pg_url="postgresql://postgres:${pg_password}@127.0.0.1:5432/postgres"
+          echo "::add-mask::$pg_url"
+          printf 'PPD_PG_URL=%s\n' "$pg_url" >> "$GITHUB_ENV"
+          server_version="$(psql --no-psqlrc --tuples-only --no-align "$pg_url" --command='SHOW server_version_num;')"
+          if [[ "$server_version" != 17* ]]; then
+            echo "Expected PostgreSQL 17; observed server_version_num=$server_version." >&2
+            exit 1
+          fi
+          echo "PostgreSQL runtime: major 17, server_version_num=$server_version, listen_addresses=$listen_addresses."
+
+      - name: Run fresh, legacy, and native concurrency scenarios
+        id: native
+        env:
+          PPD_EVIDENCE_LOG: ${{ runner.temp }}/native-concurrency-evidence.jsonl
+        run: |
+          set -o pipefail
+          npm run test:db:native 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
+
+      - name: Verify migration-failure cleanup on scratch databases
+        id: failure_injection
+        if: always() && steps.postgres_setup.outcome == 'success'
+        run: |
+          set -euo pipefail
+          failure_log="$RUNNER_TEMP/native-failure-injection.log"
+          set +e
+          node supabase/tests/run-native-postgres.mjs --self-test-migration-failure >"$failure_log" 2>&1
+          runner_exit=$?
+          set -e
+          grep -E '^(CREATED scratch database|SELF-TEST:|ERROR:|CLEANUP dropped scratch database|FAIL:)' "$failure_log" || true
+          if [[ "$runner_exit" -ne 1 ]]; then
+            echo "Failure-injection runner must return 1 after its deliberate SQL failure; observed $runner_exit." >&2
+            exit 1
+          fi
+          grep -Fq 'SELF-TEST: injecting a deliberate migration SQL failure' "$failure_log"
+          grep -Fq 'ERROR: division by zero' "$failure_log"
+          created_names="$(sed -n 's/^CREATED scratch database //p' "$failure_log" | sort)"
+          dropped_names="$(sed -n 's/^CLEANUP dropped scratch database //p' "$failure_log" | sort)"
+          if [[ -z "$created_names" || "$created_names" != "$dropped_names" ]]; then
+            echo 'Failure injection did not clean exactly the scratch databases it created.' >&2
+            exit 1
+          fi
+          created_count="$(printf '%s\n' "$created_names" | wc -l)"
+          if [[ "$created_count" -ne 2 ]]; then
+            echo "Expected cleanup of both scratch databases; observed $created_count." >&2
+            exit 1
+          fi
+          echo "Verified expected migration error and cleanup of $created_count owned scratch databases."
+
+      - name: Verify no native scratch databases remain
+        id: cleanup
+        if: always() && steps.postgres_setup.outcome == 'success'
+        run: |
+          set -euo pipefail
+          remaining="$(psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$PPD_PG_URL" \
+            --command="SELECT count(*) FROM pg_database WHERE datname ~ '^ppd_ci_(fresh|legacy)_[a-f0-9]{12}$';")"
+          printf '%s\n' "$remaining" > "$RUNNER_TEMP/native-scratch-remaining.txt"
+          if [[ "$remaining" != '0' ]]; then
+            echo "Scratch database cleanup failed; $remaining owned-pattern database(s) remain." >&2
+            exit 1
+          fi
+          echo 'Post-run database inventory confirms zero ppd_ci_fresh/legacy scratch databases remain.'
+
+      - name: Write reviewed native evidence
+        id: native_evidence
+        if: always()
+        env:
+          NATIVE_RESULT: ${{ steps.native.outcome }}
+          FAILURE_RESULT: ${{ steps.failure_injection.outcome }}
+          CLEANUP_RESULT: ${{ steps.cleanup.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          node --input-type=module <<'NODE'
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+          const get = (name, fallback = 'NOT RUN') => process.env[name] || fallback;
+          const logPath = `${process.env.RUNNER_TEMP}/native-runtime.log`;
+          const log = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+          const sqlAssertions = [...log.matchAll(/PASS: (\d+) native PostgreSQL assertions/g)].at(-1)?.[1] ?? 'NOT OBSERVED';
+          let scenarioLines = ['- A1: NOT RUN', '- A2: NOT RUN'];
+          const evidencePath = `${process.env.RUNNER_TEMP}/native-concurrency-evidence.jsonl`;
+          for (const line of (existsSync(evidencePath) ? readFileSync(evidencePath, 'utf8') : '').split(/\r?\n/)) {
+            if (!line) continue;
+            try {
+              const evidence = JSON.parse(line);
+              if (evidence.scenario !== 'SUMMARY' || evidence.event !== 'scenario_status_summary') continue;
+              const byId = new Map(evidence.scenarios.map((item) => [item.id, item.status]));
+              scenarioLines = ['A1', 'A2'].map((id) => `- ${id}: ${byId.get(id) ?? 'NOT RUN'}`);
+            } catch {}
+          }
+          const remainingPath = `${process.env.RUNNER_TEMP}/native-scratch-remaining.txt`;
+          const remaining = existsSync(remainingPath) ? readFileSync(remainingPath, 'utf8').trim() : 'NOT VERIFIED';
+          const report = [
+            '# PostgreSQL 17 native CI evidence',
+            '',
+            `- Commit: ${process.env.GITHUB_SHA}`,
+            `- Runtime: Ubuntu 24.04; Node ${process.version}; PostgreSQL 17; loopback 127.0.0.1 only`,
+            `- Native fresh/legacy/concurrency job step: ${get('NATIVE_RESULT')}`,
+            `- Native PostgreSQL SQL assertions reported by runtime: ${sqlAssertions}`,
+            ...scenarioLines,
+            `- Failure-injection cleanup step: ${get('FAILURE_RESULT')}`,
+            `- Post-run scratch database count: ${remaining} (cleanup step ${get('CLEANUP_RESULT')})`,
+            '- Database provenance: PostgreSQL cluster installed and started by this job; PPD_PG_URL is masked and targets 127.0.0.1/postgres.',
+            '',
+          ].join('\n');
+          writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/native.md`, report, { mode: 0o600 });
+          writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
+          NODE
+
+      - name: Upload reviewed native evidence
+        if: always() && steps.native_evidence.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: env-06-2-native-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}/ci-evidence/native.md
+          if-no-files-found: error
+          retention-days: 14
+
+  supabase-local:
+    name: Fresh Supabase stack, pgTAP, Auth, and concurrency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SUPABASE_ACCESS_TOKEN: ''
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Validate pinned local Supabase CLI and config
+        id: config
+        run: npm run validate:supabase-config
+
+      - name: Verify Docker runtime
+        run: docker info
+
+      - name: Start the checkout's isolated Supabase stack
+        id: start
+        run: |
+          set -euo pipefail
+          start_log="$RUNNER_TEMP/supabase-start.log"
+          if npx supabase start -x studio,realtime,storage-api,imgproxy,postgres-meta,edge-runtime,logflare,vector,mailpit,supavisor >"$start_log" 2>&1; then
+            echo 'Fresh local Supabase stack started; CLI credential-bearing startup output was suppressed.'
+          else
+            start_exit=$?
+            echo "Fresh local Supabase stack startup failed with exit code $start_exit; raw CLI output was withheld to protect generated credentials." >&2
+            exit "$start_exit"
+          fi
+          status_file="$RUNNER_TEMP/supabase-status.env"
+          if ! npx supabase status --output env >"$status_file" 2>/dev/null; then
+            echo 'Local Supabase status failed; no database tests will run.' >&2
+            exit 1
+          fi
+          node --input-type=module <<'NODE'
+          import { readFileSync, rmSync } from 'node:fs';
+
+          const path = `${process.env.RUNNER_TEMP}/supabase-status.env`;
+          for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
+            const match = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)\s*$/);
+            if (!match) continue;
+            const [, name] = match;
+            let value = match[2].trim();
+            if (value.startsWith('"') && value.endsWith('"')) {
+              try { value = JSON.parse(value); } catch { value = value.slice(1, -1); }
+            } else if (value.startsWith("'") && value.endsWith("'")) value = value.slice(1, -1);
+            if (/KEY|SECRET|PASSWORD|DB_URL|JWT/i.test(name) && value) process.stdout.write(`::add-mask::${value}\n`);
+            if (name === 'DB_URL' && value) {
+              try {
+                const password = decodeURIComponent(new URL(value).password);
+                if (password) process.stdout.write(`::add-mask::${password}\n`);
+              } catch {}
+            }
+          }
+          rmSync(path, { force: true });
+          NODE
+
+      - name: Reset the local database and verify CLI migration history
+        id: migrations
+        run: |
+          set -euo pipefail
+          reset_log="$RUNNER_TEMP/supabase-reset.log"
+          if npx supabase db reset --no-seed >"$reset_log" 2>&1; then
+            cat "$reset_log"
+          else
+            reset_exit=$?
+            cat "$reset_log"
+            echo "Local migration reset failed with exit code $reset_exit; database tests are blocked." >&2
+            exit "$reset_exit"
+          fi
+          npx supabase migration list
+
+      - name: Run real pgTAP, Auth deletion, and concurrency tests
+        id: local_tests
+        env:
+          PPD_EVIDENCE_LOG: ${{ runner.temp }}/local-concurrency-evidence.jsonl
+        run: |
+          set -o pipefail
+          npm run test:db 2>&1 | tee "$RUNNER_TEMP/supabase-runtime.log"
+
+      - name: Stop this job's local Supabase stack
+        id: stop
+        if: always() && steps.start.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          stop_log="$RUNNER_TEMP/supabase-stop.log"
+          if npx supabase stop --no-backup >"$stop_log" 2>&1; then
+            echo 'Local Supabase stack stopped with --no-backup.'
+          else
+            stop_exit=$?
+            echo "Local Supabase stack cleanup failed with exit code $stop_exit; raw CLI output was withheld." >&2
+            exit "$stop_exit"
+          fi
+
+      - name: Write reviewed local Supabase evidence
+        id: local_evidence
+        if: always()
+        env:
+          CONFIG_RESULT: ${{ steps.config.outcome }}
+          START_RESULT: ${{ steps.start.outcome }}
+          MIGRATIONS_RESULT: ${{ steps.migrations.outcome }}
+          TEST_RESULT: ${{ steps.local_tests.outcome }}
+          STOP_RESULT: ${{ steps.stop.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          node --input-type=module <<'NODE'
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+          const get = (name, fallback = 'NOT RUN') => process.env[name] || fallback;
+          const runtimePath = `${process.env.RUNNER_TEMP}/supabase-runtime.log`;
+          const runtimeLog = existsSync(runtimePath) ? readFileSync(runtimePath, 'utf8') : '';
+          const assertionLines = runtimeLog.split(/\r?\n/).map((line) => line.trim())
+            .filter((line) => /^(?:not )?ok\s+\d+(?:\s+-|\s|$)/.test(line));
+          const passedSqlAssertions = assertionLines.filter((line) => /^ok\s+\d+/.test(line)).length;
+          const failedSqlAssertions = assertionLines.filter((line) => /^not ok\s+\d+/.test(line)).length;
+          const applied = runtimeLog.match(/APPLIED MIGRATIONS \((\d+), checkout timestamp order\): ([^\r\n]+)/);
+          const databaseIdentity = runtimeLog.match(/DATABASE IDENTITY: database=postgres server=([^\s]+) server_version_num=(\d+)/);
+          const lines = [
+            '# Fresh local Supabase CI evidence',
+            '',
+            `- Commit: ${process.env.GITHUB_SHA}`,
+            `- Runtime: Ubuntu 24.04; Node ${process.version}; Supabase CLI ${existsSync('node_modules/supabase/package.json') ? JSON.parse(readFileSync('node_modules/supabase/package.json', 'utf8')).version : 'NOT OBSERVED'}`,
+            `- Database identity: ${databaseIdentity ? `server ${databaseIdentity[1]}, server_version_num ${databaseIdentity[2]}` : 'NOT OBSERVED'}`,
+            '- Project provenance: dedicated local project ID `personal-productivity-dashboard-test`; stack created by this job from the checked-out repository.',
+            '- Cloud database/ref/secret use: none; CLI commands used local defaults and no `--remote` flag.',
+            `- Config validation: ${get('CONFIG_RESULT')}`,
+            `- Fresh stack startup: ${get('START_RESULT')}`,
+            `- Local reset and ` + '`supabase migration list`' + `: ${get('MIGRATIONS_RESULT')}`,
+            `- Applied checkout migrations verified before tests: ${applied ? `${applied[1]} (${applied[2]})` : 'NOT OBSERVED'}`,
+            `- Real pgTAP assertions observed: ${passedSqlAssertions + failedSqlAssertions} (passed ${passedSqlAssertions}, failed ${failedSqlAssertions})`,
+            `- Auth deletion and concurrency integration step: ${get('TEST_RESULT')}`,
+            `- Local stack shutdown: ${get('STOP_RESULT')}`,
+          ];
+
+          let scenarios = null;
+          const evidencePath = `${process.env.RUNNER_TEMP}/local-concurrency-evidence.jsonl`;
+          if (existsSync(evidencePath)) {
+            for (const line of readFileSync(evidencePath, 'utf8').split(/\r?\n/)) {
+              if (!line) continue;
+              try {
+                const item = JSON.parse(line);
+                if (item.scenario === 'SUMMARY' && item.event === 'scenario_status_summary') scenarios = item.scenarios;
+              } catch {}
+            }
+          }
+          for (const id of ['A1', 'A2']) {
+            const scenario = scenarios?.find((item) => item.id === id);
+            lines.push(`- ${id}: ${scenario?.status ?? 'NOT RUN'}`);
+          }
+          if (existsSync(evidencePath)) {
+            const entries = readFileSync(evidencePath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => {
+              try { return JSON.parse(line); } catch { return null; }
+            }).filter(Boolean);
+            const completed = entries.filter((item) => item.event === 'cleanup_complete' && item.deleted_auth_user === true).length;
+            lines.push(`- Concurrency fixture cleanup events: ${completed} completed Auth-user cleanup(s) recorded in the runtime evidence log.`);
+          } else lines.push('- Concurrency fixture cleanup events: NOT OBSERVED');
+          lines.push('', '');
+          const report = lines.join('\n');
+          writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/supabase-local.md`, report, { mode: 0o600 });
+          writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
+          NODE
+
+      - name: Upload reviewed local Supabase evidence
+        if: always() && steps.local_evidence.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: env-06-2-supabase-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}/ci-evidence/supabase-local.md
+          if-no-files-found: error
+          retention-days: 14

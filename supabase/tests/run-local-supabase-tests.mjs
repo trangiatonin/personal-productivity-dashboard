@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -16,6 +16,34 @@ const supabasePackage = JSON.parse(await readFile(resolve(repoRoot, "node_module
 const supabaseBin = typeof supabasePackage.bin === "string" ? supabasePackage.bin : supabasePackage.bin?.supabase;
 if (!supabaseBin) throw new Error("Installed Supabase package does not expose its CLI entry point.");
 const supabaseCli = resolve(repoRoot, "node_modules/supabase", supabaseBin);
+
+async function verifyAppliedMigrations(db) {
+  const migrationsDir = resolve(repoRoot, "supabase/migrations");
+  const entries = await readdir(migrationsDir, { withFileTypes: true });
+  const unexpected = entries
+    .filter((entry) => entry.isDirectory() || (entry.isFile() && !entry.name.endsWith(".sql")))
+    .map((entry) => entry.name);
+  if (unexpected.length) throw new Error(`Unexpected migration inventory entries: ${unexpected.join(", ")}`);
+
+  const expected = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
+    .map((entry) => entry.name)
+    .sort((left, right) => left.localeCompare(right))
+    .map((name) => name.match(/^(\d{14})_[a-z0-9_]+\.sql$/)?.[1] ?? null);
+  if (!expected.length || expected.some((version) => version === null)
+    || new Set(expected).size !== expected.length) {
+    throw new Error("Local migration inventory is empty, malformed, or has duplicate timestamps.");
+  }
+
+  const result = await db.query(
+    "select version::text as version from supabase_migrations.schema_migrations order by version",
+  );
+  const applied = result.rows.map((row) => row.version);
+  if (JSON.stringify(applied) !== JSON.stringify(expected)) {
+    throw new Error(`Local database migration history does not exactly match this checkout. Expected [${expected.join(", ")}], applied [${applied.join(", ")}].`);
+  }
+  console.log(`APPLIED MIGRATIONS (${applied.length}, checkout timestamp order): ${applied.join(", ")}`);
+}
 
 function run(command, commandArgs, env, label) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -92,6 +120,7 @@ async function main() {
     await db.connect();
     const identity = await verifyPostgresIdentity(db, databaseTarget);
     console.log(`DATABASE IDENTITY: database=${identity.database} server=${identity.server_addr}:${identity.server_port} server_version_num=${identity.server_version_num}`);
+    await verifyAppliedMigrations(db);
   } finally {
     await db.end().catch(() => {});
   }
