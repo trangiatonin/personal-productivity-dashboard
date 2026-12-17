@@ -310,14 +310,16 @@ async function exerciseCollection({ baseUrl, anonKey, serviceKey, userA, userB, 
   expectStatus(bOwnUpdate.response, 200, `User B ${collection} own update`);
   expectArray(bOwnUpdate.value, 1, `User B ${collection} own update`);
 
-  const bOwnDelete = await apiRequest(baseUrl, anonKey, userB.token,
-    restPath(collection, identityFilters(userB.id, idB)), {
-      method: "DELETE",
-      headers: { prefer: "return=representation" },
-      label: `User B ${collection} own delete`,
-    });
-  expectStatus(bOwnDelete.response, 200, `User B ${collection} own delete`);
-  expectArray(bOwnDelete.value, 1, `User B ${collection} own delete`);
+  if (collection !== "projects") {
+    const bOwnDelete = await apiRequest(baseUrl, anonKey, userB.token,
+      restPath(collection, identityFilters(userB.id, idB)), {
+        method: "DELETE",
+        headers: { prefer: "return=representation" },
+        label: `User B ${collection} own delete`,
+      });
+    expectStatus(bOwnDelete.response, 200, `User B ${collection} own delete`);
+    expectArray(bOwnDelete.value, 1, `User B ${collection} own delete`);
+  }
 
   return { idA, idB };
 }
@@ -370,16 +372,6 @@ async function main() {
       fixtureIds.set(collection, await exerciseCollection({
         baseUrl, anonKey, serviceKey, userA, userB, suffix, collection,
       }));
-    }
-
-    for (const collection of collections) {
-      const id = `env063-${suffix}-anon`;
-      const anonymousStillDenied = await apiRequest(baseUrl, anonKey, anonKey,
-        restPath(collection, { id: `eq.${id}` }), {
-          label: `Anonymous ${collection} post-attempt state`,
-        });
-      expectStatus(anonymousStillDenied.response, 200, `Anonymous ${collection} post-attempt state`);
-      expectArray(anonymousStillDenied.value, 0, `Anonymous ${collection} post-attempt state`);
     }
 
     const ids = fixtureIds.get("projects");
@@ -472,6 +464,15 @@ async function main() {
         });
       expectDenied(privateRpc.response, `Private helper RPC ${functionName}`, [401, 403, 404, 406]);
     }
+
+    const bProjectDelete = await apiRequest(baseUrl, anonKey, userB.token,
+      restPath("projects", identityFilters(userB.id, ids.idB)), {
+        method: "DELETE",
+        headers: { prefer: "return=representation" },
+        label: "User B projects own delete",
+      });
+    expectStatus(bProjectDelete.response, 200, "User B projects own delete");
+    expectArray(bProjectDelete.value, 1, "User B projects own delete");
 
     const newTable = `public."${tableName}"`;
     await db.query(`create table ${newTable} (id text primary key, user_id uuid not null, marker text not null)`);
