@@ -326,6 +326,10 @@ jobs:
           const pgTapSummary = runtimeLog.match(/Files=\d+,\s*Tests=(\d+)/);
           const pgTapCount = pgTapSummary?.[1] ?? String(passedSqlAssertions + failedSqlAssertions);
           const pgTapResult = runtimeLog.match(/Result:\s*(PASS|FAIL)/)?.[1] ?? 'NOT OBSERVED';
+          const httpAssertionCount = runtimeLog.match(/^HTTP ASSERTIONS: (\d+)$/m)?.[1] ?? 'NOT OBSERVED';
+          const httpStatusCodes = runtimeLog.match(/^HTTP STATUS CODES: (.+)$/m)?.[1] ?? 'NOT OBSERVED';
+          const httpResult = runtimeLog.match(/^HTTP INTEGRATION RESULT: (PASS|FAIL)$/m)?.[1] ?? 'NOT OBSERVED';
+          const httpCleanup = runtimeLog.match(/^CLEANUP: (created_auth_users=.*)$/m)?.[1] ?? 'NOT OBSERVED';
           const authDeletionResult = /✔ Supabase Auth admin deletion removes only the selected user's six collections/.test(runtimeLog)
             ? 'PASS'
             : /✖ Supabase Auth admin deletion/.test(runtimeLog) ? 'FAIL' : 'NOT OBSERVED';
@@ -344,6 +348,11 @@ jobs:
             `- Local reset and ` + '`supabase migration list`' + `: ${get('MIGRATIONS_RESULT')}`,
             `- Applied checkout migrations verified before tests: ${applied ? `${applied[1]} (${applied[2]})` : 'NOT OBSERVED'}`,
             `- Real pgTAP assertions observed: ${pgTapCount} (suite result ${pgTapResult})`,
+            `- PostgREST/Auth/JWT/RLS HTTP assertions: ${httpAssertionCount} (result ${httpResult}; statuses ${httpStatusCodes})`,
+            '- HTTP isolation matrix: User A and User B own CRUD allowed on all six collections; cross-user reads return no rows; cross-user updates/deletes affect zero rows; wrong-owner writes are denied.',
+            '- HTTP role boundaries: anon CRUD denied on all six; authenticated JWTs are user-scoped; service_role reads both fixture owners on all six.',
+            '- New-table policy: `auto_expose_new_tables=false`; API access denied before explicit grant; authenticated owner-only access after explicit GRANT plus RLS.',
+            `- HTTP fixture cleanup: ${httpCleanup}`,
             `- Auth deletion test: ${authDeletionResult}; combined Auth/concurrency integration step: ${get('TEST_RESULT')}`,
             `- Local stack shutdown: ${get('STOP_RESULT')}`,
           ];

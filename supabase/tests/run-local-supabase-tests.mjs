@@ -96,14 +96,16 @@ async function main() {
   const values = parseStatusEnv(status);
   const apiUrl = values.get("API_URL");
   const databaseUrl = values.get("DB_URL");
+  const anonKey = values.get("ANON_KEY");
   const serviceKey = values.get("SERVICE_ROLE_KEY");
-  if (!apiUrl || !databaseUrl || !serviceKey) {
-    throw new Error("Local Supabase status did not provide API_URL, DB_URL, and SERVICE_ROLE_KEY.");
+  if (!apiUrl || !databaseUrl || !anonKey || !serviceKey) {
+    throw new Error("Local Supabase status did not provide API_URL, DB_URL, ANON_KEY, and SERVICE_ROLE_KEY.");
   }
 
   const env = {
     ...process.env,
     SUPABASE_URL: apiUrl,
+    SUPABASE_ANON_KEY: anonKey,
     SUPABASE_DB_URL: databaseUrl,
     SUPABASE_SERVICE_ROLE_KEY: serviceKey,
     PPD_TEST_ENV: "local-supabase",
@@ -129,6 +131,8 @@ async function main() {
   if (sqlCode !== 0) throw new Error(`Real pgTAP suite failed with exit code ${sqlCode}; integration tests were not started.`);
   const integrationCode = await run(process.execPath, ["--test", "supabase/tests/concurrency.test.mjs", "supabase/tests/auth-deletion.test.mjs"], env, "local Auth and concurrency integration tests");
   if (integrationCode !== 0) throw new Error(`Auth/concurrency integration tests failed with exit code ${integrationCode}.`);
+  const httpCode = await run(process.execPath, ["supabase/tests/postgrest-rls-http.mjs"], env, "PostgREST/Auth/JWT/RLS HTTP integration tests");
+  if (httpCode !== 0) throw new Error(`PostgREST/Auth/JWT/RLS HTTP integration tests failed with exit code ${httpCode}.`);
 }
 
 main().catch((error) => {

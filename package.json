@@ -8,6 +8,7 @@
     "test:db:sql": "supabase test db supabase/tests/collection-integrity.test.sql",
     "test:db:concurrency": "node --test supabase/tests/concurrency.test.mjs",
     "test:db:auth": "node --test supabase/tests/auth-deletion.test.mjs",
+    "test:db:http": "node supabase/tests/postgrest-rls-http.mjs",
     "test:db:native": "node supabase/tests/run-native-postgres.mjs",
     "check:syntax": "node supabase/tests/syntax-check.mjs",
     "validate:supabase-config": "node supabase/tests/validate-supabase-config.mjs"
