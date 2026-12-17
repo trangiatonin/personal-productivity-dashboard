@@ -128,11 +128,16 @@ async function main() {
   }
 
   const sqlCode = await run(process.execPath, [supabaseCli, "--workdir", repoRoot, "test", "db", "supabase/tests/collection-integrity.test.sql"], env, "real pgTAP suite, explicit SQL path");
-  if (sqlCode !== 0) throw new Error(`Real pgTAP suite failed with exit code ${sqlCode}; integration tests were not started.`);
   const integrationCode = await run(process.execPath, ["--test", "supabase/tests/concurrency.test.mjs", "supabase/tests/auth-deletion.test.mjs"], env, "local Auth and concurrency integration tests");
-  if (integrationCode !== 0) throw new Error(`Auth/concurrency integration tests failed with exit code ${integrationCode}.`);
   const httpCode = await run(process.execPath, ["supabase/tests/postgrest-rls-http.mjs"], env, "PostgREST/Auth/JWT/RLS HTTP integration tests");
-  if (httpCode !== 0) throw new Error(`PostgREST/Auth/JWT/RLS HTTP integration tests failed with exit code ${httpCode}.`);
+  const failures = [
+    ["real pgTAP suite", sqlCode],
+    ["Auth and concurrency integration tests", integrationCode],
+    ["PostgREST/Auth/JWT/RLS HTTP integration tests", httpCode],
+  ].filter(([, code]) => code !== 0);
+  if (failures.length) {
+    throw new Error(`Local database suites failed: ${failures.map(([label, code]) => `${label} (exit ${code})`).join("; ")}.`);
+  }
 }
 
 main().catch((error) => {
