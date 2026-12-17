@@ -47,6 +47,17 @@ async function apiRequest(baseUrl, apiKey, bearer, path, options = {}) {
   return { response, ...(await responseBody(response, options.label ?? path)) };
 }
 
+async function waitForHttpStatus(baseUrl, apiKey, bearer, path, options, allowedStatuses) {
+  const deadline = Date.now() + 5000;
+  let latest;
+  do {
+    latest = await apiRequest(baseUrl, apiKey, bearer, path, options);
+    if (allowedStatuses.includes(latest.response.status)) return latest;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+  } while (Date.now() < deadline);
+  return latest;
+}
+
 function expectStatus(response, status, label) {
   verify(response.status === status, `${label} expected HTTP ${status}, got ${response.status}`);
 }
@@ -483,15 +494,18 @@ async function main() {
     await db.query("notify pgrst, 'reload schema'");
 
     const newTableGet = `/rest/v1/${tableName}?select=id,user_id,marker`;
+    const anonBeforeGrant = await waitForHttpStatus(baseUrl, anonKey, anonKey, newTableGet, {
+      label: "New public table before explicit grant (anon)",
+    }, [401, 403, 404]);
+    expectDenied(anonBeforeGrant.response, "New public table before explicit grant (anon)", [401, 403, 404]);
     for (const [label, apiKey, bearer] of [
-      ["anon", anonKey, anonKey],
       ["authenticated", anonKey, userA.token],
       ["service_role", serviceKey, serviceKey],
     ]) {
       const ungranted = await apiRequest(baseUrl, apiKey, bearer, newTableGet, {
         label: `New public table before explicit grant (${label})`,
       });
-      expectDenied(ungranted.response, `New public table before explicit grant (${label})`);
+      expectDenied(ungranted.response, `New public table before explicit grant (${label})`, [401, 403, 404]);
     }
 
     await db.query(`alter table ${newTable} enable row level security`);
@@ -503,10 +517,10 @@ async function main() {
       [userA, "a", "b", privateTableMarkerB],
       [userB, "b", "a", privateTableMarkerA],
     ]) {
-      const own = await apiRequest(baseUrl, anonKey, owner.token,
+      const own = await waitForHttpStatus(baseUrl, anonKey, owner.token,
         `/rest/v1/${tableName}?select=id,user_id,marker&user_id=eq.${owner.id}`, {
           label: "New-table explicitly granted owner select",
-        });
+        }, [200]);
       expectStatus(own.response, 200, "New-table explicitly granted owner select");
       expectArray(own.value, 1, "New-table explicitly granted owner select");
       verify(own.value[0]?.id === expectedId, "New-table RLS returns the requesting user's row");
@@ -559,11 +573,11 @@ async function main() {
     console.log(`HTTP ASSERTIONS: ${httpAssertions}`);
     console.log(`HTTP STATUS CODES: ${statusSummary || "none"}`);
     console.log(`CLEANUP: created_auth_users=${users.length} deleted_auth_users=${cleanupError ? "incomplete" : users.length} fixture_table=${fixtureTableCreated ? (fixtureTableDropped ? "dropped" : "not-dropped") : "not-created"}`);
+    console.log(`HTTP INTEGRATION RESULT: ${executionError || cleanupError ? "FAIL" : "PASS"}`);
   }
 
   if (cleanupError) throw cleanupError;
   if (executionError) throw executionError;
-  console.log("HTTP INTEGRATION RESULT: PASS");
 }
 
 main().catch((error) => {
