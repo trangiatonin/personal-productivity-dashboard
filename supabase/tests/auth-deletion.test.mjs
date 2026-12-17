@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
 import {
+  LOCAL_SUPABASE,
   validateDatabaseTestTarget,
   validateLocalSupabaseApiTarget,
   verifyPostgresIdentity,
@@ -41,7 +42,7 @@ test("Supabase Auth admin deletion removes only the selected user's six collecti
 
   const apiTarget = validateLocalSupabaseApiTarget(baseUrl);
   const databaseTarget = validateDatabaseTestTarget(connectionString);
-  assert.equal(apiTarget.port, "54321", "Auth API must use the configured local Supabase port");
+  assert.equal(apiTarget.port, LOCAL_SUPABASE.apiPort, "Auth API must use the configured local Supabase port");
 
   const suffix = randomUUID();
   const db = new Client({ connectionString, application_name: "ppd-451-auth-deletion-test" });

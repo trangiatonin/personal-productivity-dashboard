@@ -98,6 +98,12 @@ export function validateLocalSupabaseApiTarget(apiUrl, env = process.env) {
 }
 
 export async function verifyPostgresIdentity(client, target) {
+  if (!target || (target.mode !== "native-postgres" && target.mode !== "local-supabase")) {
+    throw new Error("PostgreSQL identity verification requires an approved native-postgres or local-supabase mode.");
+  }
+  if (!target.host || !target.port || !target.database) {
+    throw new Error("PostgreSQL identity verification requires the approved host, port, and database target.");
+  }
   const { rows } = await client.query(
     "select current_database() as database, inet_server_addr()::text as server_addr, inet_server_port() as server_port, current_setting('server_version_num')::integer as server_version_num",
   );

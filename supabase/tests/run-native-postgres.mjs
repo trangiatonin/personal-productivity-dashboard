@@ -92,7 +92,12 @@ async function main() {
   try {
     await admin.connect();
     connected = true;
-    const identity = await verifyPostgresIdentity(admin, { database: "postgres", host: adminTarget.host });
+    const identity = await verifyPostgresIdentity(admin, {
+      mode: "native-postgres",
+      database: "postgres",
+      host: adminTarget.host,
+      port: adminTarget.port,
+    });
     assert.equal(identity.server_port, Number(adminTarget.port), "Native PostgreSQL listener port must match PPD_PG_URL.");
     console.log(`DATABASE IDENTITY: database=postgres host=${identity.server_addr} port=${identity.server_port} server_version_num=${identity.server_version_num}`);
 
