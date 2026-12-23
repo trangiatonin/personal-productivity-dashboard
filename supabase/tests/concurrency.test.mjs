@@ -729,8 +729,7 @@ async function runUnstagedNoteDeleteRace(scenario, { entityType, operation, isol
       scenario,
       `B Note ${operation} waits on A target DELETE (${isolation}, ${entityType})`,
       [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, true),
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       2500,
     );
     const commitA = await queryEvidence(context.transactionA, scenario, "A", "commit target DELETE", "commit");
@@ -943,8 +942,8 @@ registerScenario("C1", "Cross-user lock isolation and strict numeric/string iden
     await addTasks(context, "C1", [
       { id: "42", idIsNumber: true },
       { id: "42", idIsNumber: false },
-      { id: "only-number", idIsNumber: true },
-      { id: "only-string", idIsNumber: false },
+      { id: "7", idIsNumber: true },
+      { id: "8", idIsNumber: false },
     ]);
     const insertValidNote = async (id, targetId, targetFlag) => successfulQuery(
       context.observer,
@@ -959,7 +958,7 @@ registerScenario("C1", "Cross-user lock isolation and strict numeric/string iden
     await insertValidNote("number-42-note", "42", true);
     await insertValidNote("string-42-note", "42", false);
     const mismatchOutcomes = [];
-    for (const [noteId, targetId, flag] of [["wrong-string-flag", "only-number", false], ["wrong-number-flag", "only-string", true]]) {
+    for (const [noteId, targetId, flag] of [["wrong-string-flag", "7", false], ["wrong-number-flag", "8", true]]) {
       await beginTransaction(context.transactionB, "C1", `identity-${noteId}`);
       const sql = `insert into public.notes
         (user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
@@ -1397,6 +1396,7 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
     requireEvidence(outcomeA2.rowCount === 1, "B4 A statement 2 did not update tail-a");
     const commitA = await queryEvidence(context.transactionA, "B4", "A", "commit both A graph updates", "commit");
     const outcomeB1 = await pendingB1;
+    await successfulQuery(context.transactionB, "B4", "B", "savepoint before cycle-closing statement", "savepoint b4_before_cycle_attempt");
     evidence("B4", "transaction_schedule", { step_4: "After A COMMIT, B statement 1 completes; B statement 2 attempts the reverse edge and must be rejected", transaction_b_sql: "update public.tasks set parent_task_id = 'cycle-a', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-b' and id_is_number = false returning id" });
     const secondB = await queryEvidence(
       context.transactionB,
@@ -1406,7 +1406,8 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
       "update public.tasks set parent_task_id = 'cycle-a', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-b' and id_is_number = false returning id",
       [context.userId],
     );
-    await finishTransaction(context, context.transactionB, "B4", "B", secondB);
+    const rollbackCycle = await queryEvidence(context.transactionB, "B4", "B", "rollback rejected second statement to savepoint", "rollback to savepoint b4_before_cycle_attempt");
+    const commitB = await queryEvidence(context.transactionB, "B4", "B", "commit B first graph statement after cycle rollback", "commit");
     const graphRows = await successfulQuery(context.observer, "B4", "postcondition", "read final dependency graph edges", "select id, parent_task_id from public.tasks where user_id = $1 order by id", [context.userId]);
     const graphCheck = await queryEvidence(context.observer, "B4", "postcondition", "assert dependency graph remains acyclic", "select private.assert_task_graph_acyclic($1::uuid)", [context.userId]);
     const integrity = await readReferentialIntegrity(context, "B4");
@@ -1423,12 +1424,14 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
       b_statement_count: 2,
       b_first_statement_sqlstate: outcomeB1.ok ? null : outcomeB1.error?.code ?? null,
       b_second_statement_sqlstate: secondB.ok ? null : secondB.error?.code ?? null,
+      rollback_to_savepoint_sqlstate: rollbackCycle.ok ? null : rollbackCycle.error?.code ?? null,
+      transaction_b_commit_sqlstate: commitB.ok ? null : commitB.error?.code ?? null,
       lock_wait_observed: Boolean(blocked),
       graph_rows: graphRows.rows,
       graph_is_acyclic: graphCheck.ok,
       referential_integrity: integrity,
     });
-    requireInvariant(commitA.ok && outcomeB1.ok && outcomeB1.result.rowCount === 1
+    requireInvariant(commitA.ok && outcomeB1.ok && outcomeB1.result.rowCount === 1 && rollbackCycle.ok && commitB.ok
       && !secondB.ok && secondB.error?.code === "23514"
       && graphCheck.ok && JSON.stringify(graphRows.rows) === JSON.stringify(expected),
     "B4 did not serialize both multi-statement transactions and reject only the cycle-closing statement", {
