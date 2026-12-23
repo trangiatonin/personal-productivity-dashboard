@@ -91,6 +91,15 @@ jobs:
           set -o pipefail
           npm run test:db:native 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
 
+      - name: Run native PostgreSQL architecture POC in an owned scratch database
+        id: architecture_poc
+        if: always() && steps.postgres_setup.outcome == 'success'
+        env:
+          PPD_POC_EVIDENCE_LOG: ${{ runner.temp }}/architecture-poc-native.jsonl
+        run: |
+          set -o pipefail
+          npm run test:db:poc:native 2>&1 | tee "$RUNNER_TEMP/architecture-poc-native.log"
+
       - name: Verify migration-failure cleanup on scratch databases
         id: failure_injection
         if: always() && steps.postgres_setup.outcome == 'success'
@@ -127,19 +136,20 @@ jobs:
         run: |
           set -euo pipefail
           remaining="$(psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$PPD_PG_URL" \
-            --command="SELECT count(*) FROM pg_database WHERE datname ~ '^ppd_ci_(fresh|legacy)_[a-f0-9]{12}$';")"
+            --command="SELECT count(*) FROM pg_database WHERE datname ~ '^ppd_ci_(fresh|legacy)_[a-f0-9]{12}$' OR datname ~ '^ppd_poc_[a-f0-9]{12}$';")"
           printf '%s\n' "$remaining" > "$RUNNER_TEMP/native-scratch-remaining.txt"
           if [[ "$remaining" != '0' ]]; then
             echo "Scratch database cleanup failed; $remaining owned-pattern database(s) remain." >&2
             exit 1
           fi
-          echo 'Post-run database inventory confirms zero ppd_ci_fresh/legacy scratch databases remain.'
+          echo 'Post-run database inventory confirms zero native CI and architecture POC scratch databases remain.'
 
       - name: Write reviewed native evidence
         id: native_evidence
         if: always()
         env:
           NATIVE_RESULT: ${{ steps.native.outcome }}
+          ARCHITECTURE_POC_RESULT: ${{ steps.architecture_poc.outcome }}
           FAILURE_RESULT: ${{ steps.failure_injection.outcome }}
           CLEANUP_RESULT: ${{ steps.cleanup.outcome }}
         run: |
@@ -170,6 +180,7 @@ jobs:
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/native.md`, report, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
+          writeFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## Architecture POC\n\n- Native PostgreSQL POC: ${process.env.ARCHITECTURE_POC_RESULT ?? 'NOT RUN'}\n- Evidence: architecture-poc-native.jsonl artifact\n`, { flag: 'a' });
           NODE
 
       - name: Upload reviewed native evidence
@@ -182,6 +193,8 @@ jobs:
             ${{ runner.temp }}/native-runtime.log
             ${{ runner.temp }}/native-concurrency-evidence.jsonl
             ${{ runner.temp }}/native-scratch-remaining.txt
+            ${{ runner.temp }}/architecture-poc-native.log
+            ${{ runner.temp }}/architecture-poc-native.jsonl
           if-no-files-found: warn
           retention-days: 14
 
@@ -270,6 +283,7 @@ jobs:
         id: local_tests
         env:
           PPD_EVIDENCE_LOG: ${{ runner.temp }}/local-concurrency-evidence.jsonl
+          PPD_POC_HTTP_EVIDENCE_LOG: ${{ runner.temp }}/architecture-poc-http.jsonl
         run: |
           set -o pipefail
           npm run test:db 2>&1 | tee "$RUNNER_TEMP/supabase-runtime.log"
@@ -308,6 +322,12 @@ jobs:
           const applied = runtimeLog.match(/APPLIED MIGRATIONS \((\d+), checkout timestamp order\): ([^\r\n]+)/);
           const databaseIdentity = runtimeLog.match(/DATABASE IDENTITY: database=postgres server=([^\s]+) server_version_num=(\d+)/);
           const evidencePath = `${process.env.RUNNER_TEMP}/local-concurrency-evidence.jsonl`;
+          const architecturePath = `${process.env.RUNNER_TEMP}/architecture-poc-http.jsonl`;
+          const architectureEvents = existsSync(architecturePath)
+            ? readFileSync(architecturePath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean)
+            : [];
+          const architectureSummary = architectureEvents.find((event) => event.event === 'summary');
+          const architectureStatus = architectureSummary?.status ?? (architectureEvents.some((event) => event.status === 'INCONCLUSIVE') ? 'INCONCLUSIVE' : 'NOT OBSERVED');
           const report = localEvidence({
             commit: process.env.GITHUB_SHA,
             runtime: {
@@ -326,6 +346,9 @@ jobs:
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/supabase-local.md`, report, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
+          const architectureReport = `# POC-05 PostgREST runtime evidence\n\n- Status: ${architectureStatus}\n- Assertions: ${architectureSummary?.assertions ?? 'NOT OBSERVED'}\n- Failed assertions: ${architectureSummary?.fail_count ?? 'NOT OBSERVED'}\n- Supabase local: ${process.env.START_RESULT ?? 'NOT RUN'}\n- Runtime evidence file: architecture-poc-http.jsonl\n`;
+          writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/architecture-poc-http.md`, architectureReport, { mode: 0o600 });
+          writeFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## POC-05 PostgREST runtime\n\n- Result: ${architectureStatus}\n- Assertions: ${architectureSummary?.assertions ?? 'NOT OBSERVED'}\n- Runtime versions, HTTP status, response schema, SQLSTATE, and cleanup: see ` + '`' + 'architecture-poc-http.jsonl' + '`' + `.\n`, { flag: 'a' });
           NODE
 
       - name: Upload reviewed local Supabase evidence
@@ -337,5 +360,7 @@ jobs:
             ${{ runner.temp }}/ci-evidence/supabase-local.md
             ${{ runner.temp }}/supabase-runtime.log
             ${{ runner.temp }}/local-concurrency-evidence.jsonl
+            ${{ runner.temp }}/architecture-poc-http.jsonl
+            ${{ runner.temp }}/ci-evidence/architecture-poc-http.md
           if-no-files-found: warn
           retention-days: 14

@@ -50,6 +50,20 @@ To exercise the failure path deliberately, run `node supabase/tests/run-native-p
 
 The native harness implements only the pgTAP calls used by the SQL suite (`no_plan`, `ok`, `is`, `lives_ok`, `throws_ok`, and `finish`). Its output is labeled as **native shim** evidence; it is not a real pgTAP run and does not provide Supabase Auth or PostgREST.
 
+## Architecture proof of concept (Task 4.5-R2.1)
+
+The architecture POC is kept outside the migration directory and does not change the migration chain. Its native runner applies the checkout migrations to one uniquely named scratch database, then creates generated-column, ordinary-shadow, legacy-data, and singleton-guard prototypes there. It drops only that database at the end. PostgreSQL 17 and the same local loopback safeguards are required.
+
+```powershell
+$env:PPD_PG_URL = 'postgresql://postgres@127.0.0.1:5432/postgres'
+$env:PPD_POC_EVIDENCE_LOG = "$env:TEMP\architecture-poc-native.jsonl"
+npm.cmd run test:db:poc:native
+```
+
+The real PostgREST check runs as part of `npm run test:db` after the local database identity and migration-history checks. It creates temporary public tables with random names, reloads the local PostgREST schema cache, tests real authenticated HTTP requests, then drops those tables and deletes its temporary Auth users. It does not run against a hosted Supabase project.
+
+CI uploads JSONL runtime evidence containing command exit codes, SQLSTATEs, `pg_stat_activity`/`pg_locks` wait snapshots, observed HTTP schemas, final graph state, and cleanup checks. `architecture-poc-native.jsonl` is native PostgreSQL evidence; `architecture-poc-http.jsonl` is PostgREST evidence. A POC `FAIL` is preserved as a failure finding and does not trigger any data repair.
+
 ## Optional real Supabase Auth and pgTAP
 
 Start the dedicated local stack only when these integrations are needed. Docker is required for this optional path, but not for the native runner:

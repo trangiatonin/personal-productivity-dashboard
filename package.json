@@ -10,6 +10,8 @@
     "test:db:auth": "node --test supabase/tests/auth-deletion.test.mjs",
     "test:db:http": "node supabase/tests/postgrest-rls-http.mjs",
     "test:db:native": "node supabase/tests/run-native-postgres.mjs",
+    "test:db:poc:native": "node supabase/tests/architecture-poc-native.mjs",
+    "test:db:poc:http": "node supabase/tests/architecture-poc-postgrest.mjs",
     "check:syntax": "node supabase/tests/syntax-check.mjs",
     "validate:supabase-config": "node supabase/tests/validate-supabase-config.mjs"
   },

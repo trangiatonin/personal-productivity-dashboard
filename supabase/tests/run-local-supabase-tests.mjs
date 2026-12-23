@@ -130,10 +130,12 @@ async function main() {
   const sqlCode = await run(process.execPath, [supabaseCli, "--workdir", repoRoot, "test", "db", "supabase/tests/collection-integrity.test.sql"], env, "real pgTAP suite, explicit SQL path");
   const integrationCode = await run(process.execPath, ["--test", "supabase/tests/concurrency.test.mjs", "supabase/tests/auth-deletion.test.mjs"], env, "local Auth and concurrency integration tests");
   const httpCode = await run(process.execPath, ["supabase/tests/postgrest-rls-http.mjs"], env, "PostgREST/Auth/JWT/RLS HTTP integration tests");
+  const architecturePocCode = await run(process.execPath, ["supabase/tests/architecture-poc-postgrest.mjs"], env, "architecture POC PostgREST compatibility and API contract tests");
   const failures = [
     ["real pgTAP suite", sqlCode],
     ["Auth and concurrency integration tests", integrationCode],
     ["PostgREST/Auth/JWT/RLS HTTP integration tests", httpCode],
+    ["architecture POC PostgREST tests", architecturePocCode],
   ].filter(([, code]) => code !== 0);
   if (failures.length) {
     throw new Error(`Local database suites failed: ${failures.map(([label, code]) => `${label} (exit ${code})`).join("; ")}.`);
