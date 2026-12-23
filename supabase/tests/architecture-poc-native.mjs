@@ -108,6 +108,24 @@ async function waitBlocked(observer, waiter, blocker, label, timeoutMs = 4000) {
   return false;
 }
 
+async function waitForLockCycle(observer, first, second, label, timeoutMs = 800) {
+  const deadline = Date.now() + timeoutMs;
+  let latest = [];
+  do {
+    latest = await activitySnapshot(observer, [first, second]);
+    const a = latest.find((row) => row.application_name === first);
+    const b = latest.find((row) => row.application_name === second);
+    if (a?.blocking_pids?.some((pid) => latest.some((row) => row.application_name === second && row.pid === pid))
+      && b?.blocking_pids?.some((pid) => latest.some((row) => row.application_name === first && row.pid === pid))) {
+      evidence("LOCKS", "circular_wait_snapshot", { label, snapshot: latest });
+      return true;
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+  } while (Date.now() < deadline);
+  evidence("LOCKS", "circular_wait_snapshot_missing", { label, snapshot: latest });
+  return false;
+}
+
 async function queryEvidence(client, label, sql, params = []) {
   const result = await outcome(client, sql, params);
   evidence("SQL", "query_result", { label, sqlstate: result.sqlstate, ok: result.ok, row_count: result.rowCount, message: result.message ?? null });
@@ -255,7 +273,12 @@ async function p01(db, observer) {
         const writerCommit = await queryEvidence(writer, `${suffix} note transaction COMMIT`, "commit");
         deleteOutcome = await deletePromise;
         await outcome(deleter, "rollback");
-        check("POC-01", `${suffix} observes Note-first blocking and retains target`, blocked && writeOutcome.ok && writerCommit.ok && !deleteOutcome.ok && deleteOutcome.sqlstate === "23503", { writer_pid: writerPid, delete_pid: deletePid, delete_sqlstate: deleteOutcome.sqlstate, blocked });
+        const final = await db.query(`select
+          (select count(*)::integer from poc.tasks where user_id=$1 and id=$2 and id_is_number=false) as target_count,
+          (select count(*)::integer from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_count,
+          (select linked_entity_id from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_target`, [userA, victim, `race-note-${suffix}`]);
+        const state = final.rows[0];
+        check("POC-01", `${suffix} observes Note-first blocking and retains linked target`, blocked && writeOutcome.ok && writerCommit.ok && !deleteOutcome.ok && deleteOutcome.sqlstate === "23503" && state.target_count === 1 && state.note_count === 1 && state.note_target === victim, { writer_pid: writerPid, delete_pid: deletePid, delete_sqlstate: deleteOutcome.sqlstate, blocked, final_state: state });
       } else {
         await begin(deleter, isolation);
         const deletePromise = queryEvidence(deleter, `${suffix} target delete first`, "delete from poc.tasks where user_id=$1 and id=$2 and id_is_number=false", [userA, victim]);
@@ -268,7 +291,14 @@ async function p01(db, observer) {
         const deleterCommit = await queryEvidence(deleter, `${suffix} delete transaction COMMIT`, "commit");
         writeOutcome = await writePromise;
         await outcome(writer, "rollback");
-        check("POC-01", `${suffix} observes delete-first blocking and rejects Note link`, blocked && deleteResult.ok && deleterCommit.ok && !writeOutcome.ok && writeOutcome.sqlstate === "23503", { writer_pid: writerPid, delete_pid: deletePid, writer_sqlstate: writeOutcome.sqlstate, blocked });
+        const final = await db.query(`select
+          (select count(*)::integer from poc.tasks where user_id=$1 and id=$2 and id_is_number=false) as target_count,
+          (select count(*)::integer from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_count,
+          (select linked_entity_id from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_target`, [userA, victim, `race-note-${suffix}`]);
+        const state = final.rows[0];
+        const validFailure = isolation === "read committed" ? writeOutcome.sqlstate === "23503" : ["23503", "40001"].includes(writeOutcome.sqlstate);
+        const noteIsUnchanged = operation === "INSERT" ? state.note_count === 0 : state.note_count === 1 && state.note_target === original;
+        check("POC-01", `${suffix} observes delete-first blocking and leaves no new dangling Note`, blocked && deleteResult.ok && deleterCommit.ok && !writeOutcome.ok && validFailure && state.target_count === 0 && noteIsUnchanged, { writer_pid: writerPid, delete_pid: deletePid, writer_sqlstate: writeOutcome.sqlstate, blocked, final_state: state });
       }
     } catch (error) {
       failed.push(`POC-01: ${suffix}: ${error.message}`);
@@ -502,10 +532,10 @@ async function p04(db, observer) {
   const multiB = namedClient("poc-p04-multi-b");
   await multiA.connect(); await multiB.connect(); await multiA.query("begin");
   const multiOne = await outcome(multiA,`with chosen as (select id from poc_guard.tasks where user_id=$1 and id in ('left-a','right-a') order by id asc for update)
-    update poc_guard.tasks t set parent_id=case t.id when 'left-a' then 'left-b' else 'right-b' end where t.user_id=$1 and t.id in (select id from chosen)`,[multiUser]);
+    update poc_guard.tasks t set parent_id=case t.id when 'left-a' then 'left-b' else 'right-b' end,parent_id_is_number=false where t.user_id=$1 and t.id in (select id from chosen)`,[multiUser]);
   await multiB.query("begin");
   const multiTwoPromise = outcome(multiB,`with chosen as (select id from poc_guard.tasks where user_id=$1 and id in ('left-b','right-b') order by id desc for update)
-    update poc_guard.tasks t set parent_id=case t.id when 'left-b' then 'left-a' else 'right-a' end where t.user_id=$1 and t.id in (select id from chosen)`,[multiUser]);
+    update poc_guard.tasks t set parent_id=case t.id when 'left-b' then 'left-a' else 'right-a' end,parent_id_is_number=false where t.user_id=$1 and t.id in (select id from chosen)`,[multiUser]);
   const multiBlocked = await waitBlocked(observer,multiB.application_name,multiA.application_name,"opposite-order multi-row update");
   await multiA.query("commit");
   const multiTwo = await multiTwoPromise;
@@ -542,18 +572,19 @@ async function p04(db, observer) {
   await lockA.connect(); await lockB.connect(); await lockA.query("begin"); await lockB.query("begin");
   await lockA.query("select 1 from poc_guard.tasks where user_id=$1 and id='lock-a' for update",[lockUser]);
   await lockB.query("select 1 from poc_guard.tasks where user_id=$1 and id='lock-b' for update",[lockUser]);
-  const lockOnePromise = outcome(lockA,"update poc_guard.tasks set parent_id='lock-a' where user_id=$1 and id='lock-b'",[lockUser]);
+  const lockOnePromise = outcome(lockA,"update poc_guard.tasks set parent_id='lock-a',parent_id_is_number=false where user_id=$1 and id='lock-b'",[lockUser]);
   const lockOneBlocked = await waitBlocked(observer,lockA.application_name,lockB.application_name,"explicit row lock before graph update");
-  const lockTwoPromise = outcome(lockB,"update poc_guard.tasks set parent_id='lock-b' where user_id=$1 and id='lock-a'",[lockUser]);
+  const lockTwoPromise = outcome(lockB,"update poc_guard.tasks set parent_id='lock-b',parent_id_is_number=false where user_id=$1 and id='lock-a'",[lockUser]);
+  const lockCycleObserved = await waitForLockCycle(observer,lockA.application_name,lockB.application_name,"explicit row locks then graph updates");
   const [lockOne,lockTwo] = await Promise.all([lockOnePromise,lockTwoPromise]);
   if (lockOne.ok) await outcome(lockA,"commit"); else await outcome(lockA,"rollback");
   if (lockTwo.ok) await outcome(lockB,"commit"); else await outcome(lockB,"rollback");
-  evidence("POC-04","explicit_lock_deadlock_result",{t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,blocked:lockOneBlocked});
+  evidence("POC-04","explicit_lock_deadlock_result",{t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,blocked:lockOneBlocked,circular_wait_observed:lockCycleObserved,classification:[lockOne.sqlstate,lockTwo.sqlstate].includes("40P01")?"opposing explicit row-lock deadlock":"no 40P01 observed"});
   const lockGraph=await db.query(`with recursive w(start_id,current_id) as (
     select id,parent_id from poc_guard.tasks where user_id=$1 and parent_id is not null
     union select w.start_id,t.parent_id from w join poc_guard.tasks t on t.user_id=$1 and t.id=w.current_id where t.parent_id is not null
   ) select exists(select 1 from w where start_id=current_id) as cycle`,[lockUser]);
-  check("POC-04","explicit row locks are separately classified from A1/A2; any deadlock is captured as 40P01", lockOneBlocked && ([lockOne.sqlstate,lockTwo.sqlstate].includes("40P01") || (lockOne.ok && lockTwo.ok)) && !lockGraph.rows[0].cycle, { t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,graph_has_cycle:lockGraph.rows[0].cycle });
+  check("POC-04","explicit row-lock schedule is distinct from A1/A2 and leaves graph acyclic", lockOneBlocked && ([lockOne.sqlstate,lockTwo.sqlstate].includes("40P01") || (lockOne.ok && lockTwo.ok)) && !lockGraph.rows[0].cycle, { t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,circular_wait_observed:lockCycleObserved,graph_has_cycle:lockGraph.rows[0].cycle });
   await lockA.end(); await lockB.end();
 
   // Replace only the scratch database's per-user row lock trigger with the POC's

@@ -27,7 +27,7 @@ function evidence(event, detail = {}) {
 function check(label, condition, detail = {}) {
   const status = condition ? "PASS" : "FAIL";
   assertions += 1;
-  evidence("assertion", { status, label, ...detail });
+  evidence("assertion", { assertion_status: status, label, ...detail });
   if (!condition) failures.push(label);
   return condition;
 }
