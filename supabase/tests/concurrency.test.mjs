@@ -194,14 +194,14 @@ async function openScenario(scenario) {
   }
 }
 
-async function addUser(context, scenario) {
+async function addUser(context, scenario, userId = context.userId) {
   await successfulQuery(
     context.observer,
     scenario,
     "fixture",
     "insert auth user fixture",
     "insert into auth.users (id, aud, role, email, encrypted_password) values ($1, 'authenticated', 'authenticated', $2, '')",
-    [context.userId, `${context.userId}@example.invalid`],
+    [userId, `${userId}@example.invalid`],
   );
 }
 
@@ -209,11 +209,22 @@ function buildTaskInsert(userId, tasks) {
   const params = [];
   const values = tasks.map((task) => {
     const base = params.length + 1;
-    params.push(userId, task.id, task.title ?? task.id, task.parentId ?? null, task.parentId === null || task.parentId === undefined ? null : false);
-    return `($${base}::uuid, $${base + 1}::text, false, clock_timestamp(), clock_timestamp(), $${base + 2}::text, '', 'todo', 'low', $${base + 3}::text, $${base + 4}::boolean)`;
+    params.push(
+      userId,
+      task.id,
+      task.idIsNumber ?? false,
+      task.title ?? task.id,
+      task.parentId ?? null,
+      task.parentId === null || task.parentId === undefined ? null : (task.parentIdIsNumber ?? false),
+      task.projectId ?? null,
+      task.projectId === null || task.projectId === undefined ? null : (task.projectIdIsNumber ?? false),
+      task.goalId ?? null,
+      task.goalId === null || task.goalId === undefined ? null : (task.goalIdIsNumber ?? false),
+    );
+    return `($${base}::uuid, $${base + 1}::text, $${base + 2}::boolean, clock_timestamp(), clock_timestamp(), $${base + 3}::text, '', 'todo', 'low', $${base + 4}::text, $${base + 5}::boolean, $${base + 6}::text, $${base + 7}::boolean, $${base + 8}::text, $${base + 9}::boolean)`;
   });
   return {
-    sql: `insert into public.tasks (user_id, id, id_is_number, created_at, updated_at, title, description, status, priority, parent_task_id, parent_task_id_is_number) values\n  ${values.join(",\n  ")}`,
+    sql: `insert into public.tasks (user_id, id, id_is_number, created_at, updated_at, title, description, status, priority, parent_task_id, parent_task_id_is_number, project_id, project_id_is_number, goal_id, goal_id_is_number) values\n  ${values.join(",\n  ")}`,
     params,
   };
 }
@@ -224,11 +235,17 @@ async function addTasks(context, scenario, tasks) {
   await successfulQuery(context.observer, scenario, "fixture", "insert task fixtures", fixture.sql, fixture.params);
 }
 
-async function beginTransaction(connection, scenario, transaction) {
-  await successfulQuery(connection, scenario, transaction, "begin read committed", "begin isolation level read committed");
-  const xid = await successfulQuery(connection, scenario, transaction, "capture transaction id", "select txid_current()::text as transaction_id, pg_backend_pid() as backend_pid");
+async function beginTransaction(connection, scenario, transaction, isolation = "read committed", captureSnapshot = false) {
+  const normalizedIsolation = isolation.toLowerCase();
+  requireEvidence(["read committed", "repeatable read", "serializable"].includes(normalizedIsolation), "Unsupported isolation level requested", { isolation });
+  await successfulQuery(connection, scenario, transaction, `begin isolation level ${normalizedIsolation}`, `begin isolation level ${normalizedIsolation}`);
+  const captureSql = captureSnapshot
+    ? "select txid_current()::text as transaction_id, txid_current_snapshot()::text as snapshot, pg_backend_pid() as backend_pid"
+    : "select txid_current()::text as transaction_id, pg_backend_pid() as backend_pid";
+  const xid = await successfulQuery(connection, scenario, transaction, captureSnapshot ? "capture transaction id and snapshot" : "capture transaction id", captureSql);
   evidence(scenario, "transaction_started", {
     transaction,
+    isolation: normalizedIsolation,
     application_name: connection.application_name,
     ...xid.rows[0],
     at: new Date().toISOString(),
@@ -351,20 +368,44 @@ async function cleanupScenario(context) {
       at: new Date().toISOString(),
     });
   }
+  const cleanupUserIds = [...new Set([context.userId, ...(context.cleanupUserIds ?? [])])];
   const deletion = await queryEvidence(
     context.observer,
     context.scenario,
     "cleanup",
-    "delete auth user fixture and cascaded test rows",
-    "delete from auth.users where id = $1",
-    [context.userId],
+    "delete auth user fixtures and cascaded test rows",
+    "delete from auth.users where id = any($1::uuid[])",
+    [cleanupUserIds],
   );
+  const inventory = await queryEvidence(
+    context.observer,
+    context.scenario,
+    "cleanup",
+    "verify auth and collection fixtures are absent",
+    `select
+      (select count(*)::integer from auth.users where id = any($1::uuid[])) as auth_users,
+      (select count(*)::integer from public.notes where user_id = any($1::uuid[])) as notes,
+      (select count(*)::integer from public.tasks where user_id = any($1::uuid[])) as tasks,
+      (select count(*)::integer from public.goals where user_id = any($1::uuid[])) as goals,
+      (select count(*)::integer from public.projects where user_id = any($1::uuid[])) as projects,
+      (select count(*)::integer from public.finance where user_id = any($1::uuid[])) as finance,
+      (select count(*)::integer from public.habits where user_id = any($1::uuid[])) as habits`,
+    [cleanupUserIds],
+  );
+  const inventoryClear = inventory.ok && Object.values(inventory.result.rows[0]).every((count) => Number(count) === 0);
   evidence(context.scenario, "cleanup_complete", {
-    user_id: context.userId,
+    user_ids: cleanupUserIds,
     deleted_auth_user: deletion.ok,
+    deleted_user_rows: deletion.ok ? deletion.result.rowCount : null,
+    inventory_clear: inventoryClear,
+    remaining_fixture_rows: inventory.ok ? inventory.result.rows[0] : null,
     at: new Date().toISOString(),
   });
   await Promise.all(context.connections.map((connection) => connection.end().catch(() => {})));
+  requireInvariant(deletion.ok && inventoryClear, "Scenario fixture cleanup left rows or failed to verify removal", {
+    deletion: deletion.ok ? { row_count: deletion.result.rowCount } : errorDetails(deletion.error),
+    inventory: inventory.ok ? inventory.result.rows[0] : errorDetails(inventory.error),
+  });
 }
 
 async function noteAndTargetState(context, scenario, targetId, noteId) {
@@ -398,8 +439,8 @@ async function finishTransaction(context, connection, scenario, transaction, out
   return queryEvidence(connection, scenario, transaction, "rollback", "rollback");
 }
 
-function registerScenario(id, description, body) {
-  test(`${id} — ${description}`, { timeout: 45000 }, async (testContext) => {
+function registerScenario(id, description, body, timeout = 45000) {
+  test(`${id} — ${description}`, { timeout }, async (testContext) => {
     let result;
     try {
       result = await body();
@@ -534,6 +575,543 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
 
 registerScenario("A1", "Note INSERT vs target DELETE", () => runNoteDeleteRace("A1", false));
 registerScenario("A2", "Note UPDATE vs target DELETE", () => runNoteDeleteRace("A2", true));
+
+const entityTables = Object.freeze({ tasks: "tasks", goals: "goals", projects: "projects" });
+
+async function addEntity(context, scenario, entityType, id, idIsNumber = false) {
+  requireEvidence(Object.hasOwn(entityTables, entityType), "Unsupported linked entity fixture type", { entityType });
+  const isProject = entityType === "projects";
+  const sql = isProject
+    ? "insert into public.projects (user_id, id, id_is_number, created_at, updated_at, name, description, status) values ($1, $2, $3, clock_timestamp(), clock_timestamp(), 'race project', '', 'active')"
+    : entityType === "goals"
+      ? "insert into public.goals (user_id, id, id_is_number, created_at, updated_at, title, description, status) values ($1, $2, $3, clock_timestamp(), clock_timestamp(), 'race goal', '', 'active')"
+      : null;
+  if (!sql) return addTasks(context, scenario, [{ id, idIsNumber }]);
+  await successfulQuery(context.observer, scenario, "fixture", `insert ${entityType} target fixture`, sql, [context.userId, id, idIsNumber]);
+}
+
+async function addFinance(context, scenario, id, projectId = null) {
+  const sql = `insert into public.finance
+    (user_id, id, id_is_number, created_at, updated_at, type, amount_minor, currency, description, occurred_at, project_id, project_id_is_number)
+    values ($1, $2, false, clock_timestamp(), clock_timestamp(), 'expense', 1, 'VND', 'race fixture', clock_timestamp(), $3, $4)`;
+  await successfulQuery(context.observer, scenario, "fixture", "insert finance fixture", sql, [context.userId, id, projectId, projectId === null ? null : false]);
+}
+
+async function readNoteTargetState(context, scenario, entityType, targetId, targetIdIsNumber, noteId) {
+  const table = entityTables[entityType];
+  requireEvidence(Boolean(table), "Unsupported linked entity state query", { entityType });
+  const sql = `select
+    (select count(*)::integer from public.${table} where user_id = $1 and id = $2 and id_is_number = $3) as target_count,
+    (select count(*)::integer from public.notes where user_id = $1 and id = $4 and id_is_number = false) as note_count,
+    (select jsonb_build_object('linked_entity_type', linked_entity_type, 'linked_entity_id', linked_entity_id, 'linked_entity_id_is_number', linked_entity_id_is_number)
+       from public.notes where user_id = $1 and id = $4 and id_is_number = false) as note_state,
+    (select count(*)::integer from public.notes n where n.user_id = $1 and n.linked_entity_type = $5
+       and n.linked_entity_id = $2 and n.linked_entity_id_is_number = $3
+       and not exists (select 1 from public.${table} target where target.user_id = n.user_id and target.id = n.linked_entity_id and target.id_is_number = n.linked_entity_id_is_number)
+    ) as dangling_note_count`;
+  const result = await successfulQuery(context.observer, scenario, "postcondition", "check deleted target and note state", sql, [context.userId, targetId, targetIdIsNumber, noteId, entityType]);
+  return result.rows[0];
+}
+
+async function readReferentialIntegrity(context, scenario, userId = context.userId) {
+  const sql = `select
+    (select count(*)::integer from public.notes n where n.user_id = $1 and n.linked_entity_type is not null and not case n.linked_entity_type
+      when 'tasks' then exists (select 1 from public.tasks t where (t.user_id,t.id,t.id_is_number)=(n.user_id,n.linked_entity_id,n.linked_entity_id_is_number))
+      when 'goals' then exists (select 1 from public.goals g where (g.user_id,g.id,g.id_is_number)=(n.user_id,n.linked_entity_id,n.linked_entity_id_is_number))
+      when 'projects' then exists (select 1 from public.projects p where (p.user_id,p.id,p.id_is_number)=(n.user_id,n.linked_entity_id,n.linked_entity_id_is_number))
+      else false end) as dangling_notes,
+    (select count(*)::integer from public.tasks t where t.user_id = $1 and t.parent_task_id is not null
+      and not exists (select 1 from public.tasks p where (p.user_id,p.id,p.id_is_number)=(t.user_id,t.parent_task_id,t.parent_task_id_is_number))) as dangling_task_parents,
+    (select count(*)::integer from public.tasks t where t.user_id = $1 and t.project_id is not null
+      and not exists (select 1 from public.projects p where (p.user_id,p.id,p.id_is_number)=(t.user_id,t.project_id,t.project_id_is_number))) as dangling_task_projects,
+    (select count(*)::integer from public.tasks t where t.user_id = $1 and t.goal_id is not null
+      and not exists (select 1 from public.goals g where (g.user_id,g.id,g.id_is_number)=(t.user_id,t.goal_id,t.goal_id_is_number))) as dangling_task_goals,
+    (select count(*)::integer from public.finance f where f.user_id = $1 and f.project_id is not null
+      and not exists (select 1 from public.projects p where (p.user_id,p.id,p.id_is_number)=(f.user_id,f.project_id,f.project_id_is_number))) as dangling_finance_projects`;
+  const result = await successfulQuery(context.observer, scenario, "postcondition", "check all fixture referential integrity", sql, [userId]);
+  const counts = result.rows[0];
+  evidence(scenario, "referential_integrity_snapshot", { user_id: userId, counts });
+  requireInvariant(Object.values(counts).every((count) => Number(count) === 0), "A concurrency scenario left an orphan reference", { user_id: userId, counts });
+  return counts;
+}
+
+function noteWriteStatement(context, entityType, targetId, operation, noteId) {
+  if (operation === "insert") {
+    return {
+      sql: `insert into public.notes
+        (user_id, id, id_is_number, created_at, updated_at, title, content, tags, is_pinned, linked_entity_type, linked_entity_id, linked_entity_id_is_number)
+        values ($1, $2, false, clock_timestamp(), clock_timestamp(), 'race note', '', '[]'::jsonb, false, $3, $4, $5)`,
+      params: [context.userId, noteId, entityType, targetId, false],
+      label: `insert note linked to ${entityType}`,
+    };
+  }
+  return {
+    sql: `update public.notes set linked_entity_type = $3, linked_entity_id = $4, linked_entity_id_is_number = $5
+      where user_id = $1 and id = $2 and id_is_number = false returning id`,
+    params: [context.userId, noteId, entityType, targetId, false],
+    label: `update note to reference ${entityType}`,
+  };
+}
+
+function subcaseResult(label, result) {
+  return { subcase: label, ...result };
+}
+
+async function captureSubcase(scenario, label, run) {
+  try {
+    const result = await run();
+    const captured = subcaseResult(label, result);
+    evidence(scenario, "subscenario_result", captured);
+    return captured;
+  } catch (error) {
+    const captured = subcaseResult(label, {
+      status: error instanceof ScenarioIssue ? error.status : "INCONCLUSIVE",
+      reason: error.message,
+      details: error instanceof ScenarioIssue ? error.details : errorDetails(error),
+    });
+    evidence(scenario, "subscenario_result", captured);
+    return captured;
+  }
+}
+
+function aggregateSubcases(results, reason) {
+  const failed = results.filter((result) => result.status === "FAIL");
+  const inconclusive = results.filter((result) => result.status === "INCONCLUSIVE");
+  return {
+    status: failed.length ? "FAIL" : inconclusive.length ? "INCONCLUSIVE" : "PASS",
+    reason: failed.length ? `${failed.length} subscenario(s) failed.` : inconclusive.length ? `${inconclusive.length} subscenario(s) were inconclusive.` : reason,
+    details: { subscenarios: results },
+  };
+}
+
+async function runUnstagedNoteDeleteRace(scenario, { entityType, operation, isolation = "read committed", writerFirst = false }) {
+  let context;
+  try {
+    context = await openScenario(scenario);
+    await addUser(context, scenario);
+    const targetId = `${entityType}-delete-target`;
+    const oldTargetId = `${entityType}-old-target`;
+    const noteId = `${entityType}-${operation}-note`;
+    await addEntity(context, scenario, entityType, targetId);
+    if (operation === "update") {
+      await addEntity(context, scenario, entityType, oldTargetId);
+      const noteSql = `insert into public.notes
+        (user_id, id, id_is_number, created_at, updated_at, title, content, tags, is_pinned, linked_entity_type, linked_entity_id, linked_entity_id_is_number)
+        values ($1, $2, false, clock_timestamp(), clock_timestamp(), 'existing race note', '', '[]'::jsonb, false, $3, $4, false)`;
+      await successfulQuery(context.observer, scenario, "fixture", "insert note update fixture", noteSql, [context.userId, noteId, entityType, oldTargetId]);
+    }
+
+    if (writerFirst) await beginTransaction(context.transactionB, scenario, "B", isolation, true);
+    await beginTransaction(context.transactionA, scenario, "A");
+    const targetDeleteSql = `delete from public.${entityTables[entityType]} where user_id = $1 and id = $2 and id_is_number = false returning id`;
+    evidence(scenario, "transaction_schedule", {
+      subcase: `${isolation} ${operation} ${entityType}`,
+      step_1: "A executes and completes DELETE without any SELECT or SELECT FOR UPDATE of the target",
+      transaction_a_sql: targetDeleteSql,
+      transaction_a_application_name: context.transactionA.application_name,
+      transaction_a_pid: context.transactionA.processID,
+    });
+    const deleteOutcome = await successfulQuery(context.transactionA, scenario, "A", "A deletes target without staging a row lock", targetDeleteSql, [context.userId, targetId]);
+    requireEvidence(deleteOutcome.rowCount === 1, "A did not delete exactly the intended target row", { row_count: deleteOutcome.rowCount });
+    if (!writerFirst) await beginTransaction(context.transactionB, scenario, "B", isolation, isolation !== "read committed");
+
+    const writer = noteWriteStatement(context, entityType, targetId, operation, noteId);
+    evidence(scenario, "transaction_schedule", {
+      subcase: `${isolation} ${operation} ${entityType}`,
+      step_2: "B executes Note INSERT/UPDATE while A's DELETE remains uncommitted",
+      transaction_b_sql: writer.sql,
+      transaction_b_application_name: context.transactionB.application_name,
+      transaction_b_pid: context.transactionB.processID,
+    });
+    const noteAttempt = launchQuery(context, context.transactionB, scenario, "B", writer.label, writer.sql, writer.params);
+    const blocked = await waitForLockState(
+      context,
+      scenario,
+      `B Note ${operation} waits on A target DELETE (${isolation}, ${entityType})`,
+      [context.transactionA.application_name, context.transactionB.application_name],
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
+        && hasAdvisoryLock(snapshot, context.transactionB.application_name, true),
+      2500,
+    );
+    const commitA = await queryEvidence(context.transactionA, scenario, "A", "commit target DELETE", "commit");
+    const noteOutcome = await noteAttempt;
+    await finishTransaction(context, context.transactionB, scenario, "B", noteOutcome);
+    const state = await readNoteTargetState(context, scenario, entityType, targetId, false, noteId);
+    const integrity = await readReferentialIntegrity(context, scenario);
+    evidence(scenario, "race_outcomes", {
+      subcase: `${isolation} ${operation} ${entityType}`,
+      isolation,
+      transaction_a_sqlstate: commitA.ok ? null : commitA.error?.code ?? null,
+      transaction_b_sqlstate: noteOutcome.ok ? null : noteOutcome.error?.code ?? null,
+      transaction_b_error: noteOutcome.ok ? null : errorDetails(noteOutcome.error),
+      blocked_lock_state_observed: Boolean(blocked),
+      final_note_target_state: state,
+      referential_integrity: integrity,
+    });
+
+    const expectedNoteCount = operation === "insert" ? 0 : 1;
+    requireInvariant(commitA.ok && state.target_count === 0 && Number(state.note_count) === expectedNoteCount
+      && Number(state.dangling_note_count) === 0,
+    "Note/delete postconditions did not match the scheduled winner", { state, commit_a_ok: commitA.ok, operation });
+    if (!blocked) return { status: "INCONCLUSIVE", reason: "The expected live lock wait was not observed in pg_stat_activity/pg_locks/pg_blocking_pids.", details: { sqlstate: noteOutcome.ok ? null : noteOutcome.error?.code, state } };
+    if (!noteOutcome.ok && noteOutcome.error?.code === "40P01") {
+      return { status: "FAIL", reason: "A real deadlock was reported as SQLSTATE 40P01 during the target DELETE race.", details: { state, lock_snapshot_observed: true } };
+    }
+    if (!noteOutcome.ok && ["23503", "40001"].includes(noteOutcome.error?.code)) {
+      return { status: "PASS", reason: "The target DELETE committed; the competing note write aborted with a referential or serialization SQLSTATE and left no orphan.", details: { sqlstate: noteOutcome.error.code, state } };
+    }
+    return { status: "FAIL", reason: "The competing Note write unexpectedly succeeded or returned an unrecognized SQLSTATE.", details: { sqlstate: noteOutcome.ok ? null : noteOutcome.error?.code, state } };
+  } finally {
+    await cleanupScenario(context);
+  }
+}
+
+registerScenario("A3", "Note INSERT/UPDATE races with target DELETE and no staged SELECT FOR UPDATE", async () => {
+  const results = [];
+  for (const entityType of ["tasks", "goals", "projects"]) {
+    for (const operation of ["insert", "update"]) {
+      results.push(await captureSubcase("A3", `${operation} ${entityType}`, () =>
+        runUnstagedNoteDeleteRace("A3", { entityType, operation })));
+    }
+  }
+  return aggregateSubcases(results, "All Note INSERT/UPDATE target DELETE races exposed the real wait and completed without orphans.");
+});
+
+registerScenario("A4", "Note INSERT/UPDATE vs target DELETE under three isolation levels", async () => {
+  const results = [];
+  for (const isolation of ["read committed", "repeatable read", "serializable"]) {
+    for (const entityType of ["tasks", "goals", "projects"]) {
+      for (const operation of ["insert", "update"]) {
+        results.push(await captureSubcase("A4", `${isolation} ${operation} ${entityType}`, () =>
+          runUnstagedNoteDeleteRace("A4", { entityType, operation, isolation, writerFirst: true })));
+      }
+    }
+  }
+  return aggregateSubcases(results, "All isolation-level Note/target races were observed and left referentially valid state.");
+}, 120000);
+
+async function runAuthDeleteRace(scenario, writeType) {
+  let context;
+  try {
+    context = await openScenario(scenario);
+    await addUser(context, scenario);
+    await addTasks(context, scenario, [{ id: "auth-race-target" }]);
+    if (writeType === "note-insert") {
+      const noteSql = `insert into public.notes
+        (user_id, id, id_is_number, created_at, updated_at, title, content, tags, is_pinned, linked_entity_type, linked_entity_id, linked_entity_id_is_number)
+        values ($1, 'auth-race-note', false, clock_timestamp(), clock_timestamp(), 'auth race', '', '[]'::jsonb, false, 'tasks', 'auth-race-target', false)`;
+      evidence(scenario, "transaction_schedule", { subcase: writeType, step_1: "A DELETEs auth.users and its cleanup trigger deletes collection rows, but A stays uncommitted", step_2: "B INSERTs a Note referencing the task being deleted", transaction_a_sql: "delete from auth.users where id = $1 returning id", transaction_b_sql: noteSql });
+    }
+    await beginTransaction(context.transactionA, scenario, "A");
+    const deleteUser = await successfulQuery(context.transactionA, scenario, "A", "A deletes auth user and invokes cleanup trigger", "delete from auth.users where id = $1 returning id", [context.userId]);
+    requireEvidence(deleteUser.rowCount === 1, "A did not delete the expected auth.users fixture");
+    await beginTransaction(context.transactionB, scenario, "B");
+
+    let write;
+    if (writeType === "note-insert") {
+      write = {
+        label: "B inserts Note against task under auth cleanup",
+        sql: `insert into public.notes
+          (user_id, id, id_is_number, created_at, updated_at, title, content, tags, is_pinned, linked_entity_type, linked_entity_id, linked_entity_id_is_number)
+          values ($1, 'auth-race-note', false, clock_timestamp(), clock_timestamp(), 'auth race', '', '[]'::jsonb, false, 'tasks', 'auth-race-target', false)`,
+        params: [context.userId],
+      };
+    } else if (writeType === "task-insert") {
+      const task = buildTaskInsert(context.userId, [{ id: "auth-race-new-task" }]);
+      write = { label: "B inserts Task under auth cleanup", ...task };
+    } else {
+      write = {
+        label: "B updates Task title under auth cleanup",
+        sql: "update public.tasks set title = 'concurrent title' where user_id = $1 and id = 'auth-race-target' and id_is_number = false returning id",
+        params: [context.userId],
+      };
+    }
+    evidence(scenario, "transaction_schedule", {
+      subcase: writeType,
+      step_1: "A's auth.users DELETE and before trigger have completed; A holds the delete transaction open",
+      step_2: "B starts the specified Note/Task write against A's pending cleanup",
+      transaction_a_application_name: context.transactionA.application_name,
+      transaction_a_pid: context.transactionA.processID,
+      transaction_b_sql: write.sql,
+      transaction_b_application_name: context.transactionB.application_name,
+      transaction_b_pid: context.transactionB.processID,
+    });
+    const attempt = launchQuery(context, context.transactionB, scenario, "B", write.label, write.sql, write.params);
+    const blocked = await waitForLockState(
+      context,
+      scenario,
+      `B ${writeType} waits for A auth.users cleanup`,
+      [context.transactionA.application_name, context.transactionB.application_name],
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
+      2500,
+    );
+    const commitA = await queryEvidence(context.transactionA, scenario, "A", "commit auth.users DELETE and cleanup", "commit");
+    const outcome = await attempt;
+    await finishTransaction(context, context.transactionB, scenario, "B", outcome);
+    const state = await successfulQuery(
+      context.observer,
+      scenario,
+      "postcondition",
+      "check auth user and all collections after concurrent delete",
+      `select
+        (select count(*)::integer from auth.users where id = $1) as auth_user_count,
+        (select count(*)::integer from public.notes where user_id = $1) as notes_count,
+        (select count(*)::integer from public.tasks where user_id = $1) as tasks_count,
+        (select count(*)::integer from public.goals where user_id = $1) as goals_count,
+        (select count(*)::integer from public.projects where user_id = $1) as projects_count,
+        (select count(*)::integer from public.finance where user_id = $1) as finance_count`,
+      [context.userId],
+    );
+    const integrity = await readReferentialIntegrity(context, scenario);
+    evidence(scenario, "race_outcomes", {
+      subcase: writeType,
+      transaction_a_sqlstate: commitA.ok ? null : commitA.error?.code ?? null,
+      transaction_b_sqlstate: outcome.ok ? null : outcome.error?.code ?? null,
+      transaction_b_row_count: outcome.ok ? outcome.result.rowCount : null,
+      blocked_lock_state_observed: Boolean(blocked),
+      final_state: state.rows[0],
+      referential_integrity: integrity,
+    });
+    requireInvariant(commitA.ok && Object.values(state.rows[0]).every((count) => Number(count) === 0), "auth.users delete and cleanup did not remove the entire user fixture", { state: state.rows[0] });
+    if (!blocked) return { status: "INCONCLUSIVE", reason: "The lock observer did not capture B blocked by A before either transaction completed.", details: { sqlstate: outcome.ok ? null : outcome.error?.code, state: state.rows[0] } };
+    if (!outcome.ok && outcome.error?.code === "40P01") return { status: "FAIL", reason: "Concurrent auth cleanup reproduced SQLSTATE 40P01.", details: { state: state.rows[0] } };
+    const expected = writeType === "task-update" ? outcome.ok && outcome.result.rowCount === 0 : !outcome.ok && outcome.error?.code === "23503";
+    requireInvariant(expected, "Concurrent Note/Task write had an unexpected outcome after auth deletion", { write_type: writeType, sqlstate: outcome.ok ? null : outcome.error?.code, row_count: outcome.ok ? outcome.result.rowCount : null });
+    return { status: "PASS", reason: "Auth cleanup won the observed lock race; the concurrent write failed or matched zero deleted rows and left no fixture data.", details: { write_type: writeType, sqlstate: outcome.ok ? null : outcome.error?.code, row_count: outcome.ok ? outcome.result.rowCount : null } };
+  } finally {
+    await cleanupScenario(context);
+  }
+}
+
+registerScenario("A5", "DELETE auth.users vs concurrent Note and Task writes", async () => {
+  const results = [];
+  for (const writeType of ["note-insert", "task-insert", "task-update"]) {
+    results.push(await captureSubcase("A5", writeType, () => runAuthDeleteRace("A5", writeType)));
+  }
+  return aggregateSubcases(results, "Auth deletion races against Note INSERT, Task INSERT, and Task UPDATE were observed and cleaned.");
+});
+
+registerScenario("C1", "Cross-user lock isolation and strict numeric/string identity", async () => {
+  let context;
+  try {
+    context = await openScenario("C1");
+    const otherUserId = randomUUID();
+    context.cleanupUserIds = [otherUserId];
+    await addUser(context, "C1", context.userId);
+    await addUser(context, "C1", otherUserId);
+    await addTasks(context, "C1", [{ id: "shared-target" }]);
+    await successfulQuery(context.observer, "C1", "fixture", "insert same textual target for other user", "insert into public.tasks (user_id,id,id_is_number,created_at,updated_at,title,description,status,priority) values ($1,'shared-target',false,clock_timestamp(),clock_timestamp(),'other user task','','todo','low')", [otherUserId]);
+    await beginTransaction(context.transactionA, "C1", "A");
+    const deleteA = await successfulQuery(context.transactionA, "C1", "A", "A deletes User A shared target and holds commit", "delete from public.tasks where user_id = $1 and id = 'shared-target' and id_is_number = false returning id", [context.userId]);
+    requireEvidence(deleteA.rowCount === 1, "A did not delete User A target");
+    await beginTransaction(context.transactionB, "C1", "B");
+    const noteSql = `insert into public.notes
+      (user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+      values ($1,'other-user-note',false,clock_timestamp(),clock_timestamp(),'other user note','','[]'::jsonb,false,'tasks','shared-target',false)`;
+    evidence("C1", "transaction_schedule", { step_1: "A holds User A target DELETE open", step_2: "B inserts a Note for User B referencing User B's same-text target", transaction_a_pid: context.transactionA.processID, transaction_b_pid: context.transactionB.processID, transaction_b_sql: noteSql });
+    const otherWrite = await queryEvidence(context.transactionB, "C1", "B", "B writes User B note while User A delete is open", noteSql, [otherUserId]);
+    const otherWriteCompletedAt = new Date().toISOString();
+    const crossUserSnapshot = await lockSnapshot(context, "C1", [context.transactionA.application_name, context.transactionB.application_name]);
+    const rowA = activity(crossUserSnapshot, context.transactionA.application_name);
+    const rowB = activity(crossUserSnapshot, context.transactionB.application_name);
+    evidence("C1", "cross_user_lock_state", {
+      same_textual_target_id: "shared-target",
+      different_user_ids: [context.userId, otherUserId],
+      transaction_a_still_open: rowA?.state === "idle in transaction",
+      transaction_b_blocking_pids: rowB?.blocking_pids ?? null,
+      activities_and_locks: crossUserSnapshot,
+    });
+    requireEvidence(rowA?.state === "idle in transaction", "A was no longer holding the User A target delete when cross-user isolation was sampled", { activities_and_locks: crossUserSnapshot });
+    requireInvariant(otherWrite.ok, "User B's write was affected by User A's competing delete", { sqlstate: otherWrite.ok ? null : otherWrite.error?.code, error: otherWrite.ok ? null : errorDetails(otherWrite.error) });
+    requireInvariant(!(rowB?.blocking_pids?.includes(context.transactionA.processID)), "User B writer was blocked by User A transaction despite distinct owner identity", { activities_and_locks: crossUserSnapshot });
+    const commitB = await queryEvidence(context.transactionB, "C1", "B", "commit User B note", "commit");
+    const aCommitStartedAt = new Date().toISOString();
+    const commitA = await queryEvidence(context.transactionA, "C1", "A", "commit User A target DELETE", "commit");
+    requireInvariant(commitA.ok && commitB.ok, "Cross-user race did not commit both independent outcomes");
+    evidence("C1", "race_outcomes", {
+      subcase: "same textual target across different users",
+      transaction_a_sqlstate: commitA.ok ? null : commitA.error?.code ?? null,
+      transaction_b_note_sqlstate: otherWrite.ok ? null : otherWrite.error?.code ?? null,
+      transaction_b_commit_sqlstate: commitB.ok ? null : commitB.error?.code ?? null,
+      transaction_b_blocking_pids: rowB?.blocking_pids ?? [],
+      transaction_b_write_completed_at: otherWriteCompletedAt,
+      transaction_a_commit_started_at: aCommitStartedAt,
+      transaction_b_completed_before_a_commit: Date.parse(otherWriteCompletedAt) < Date.parse(aCommitStartedAt),
+    });
+    requireInvariant(Date.parse(otherWriteCompletedAt) < Date.parse(aCommitStartedAt), "Cross-user write did not finish while User A's delete transaction was still open");
+
+    await addTasks(context, "C1", [
+      { id: "42", idIsNumber: true },
+      { id: "42", idIsNumber: false },
+      { id: "only-number", idIsNumber: true },
+      { id: "only-string", idIsNumber: false },
+    ]);
+    const insertValidNote = async (id, targetId, targetFlag) => successfulQuery(
+      context.observer,
+      "C1",
+      "identity-check",
+      `insert ${targetFlag ? "number" : "string"} identity note ${id}`,
+      `insert into public.notes
+       (user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+       values ($1,$2,false,clock_timestamp(),clock_timestamp(),'identity','','[]'::jsonb,false,'tasks',$3,$4)`,
+      [context.userId, id, targetId, targetFlag],
+    );
+    await insertValidNote("number-42-note", "42", true);
+    await insertValidNote("string-42-note", "42", false);
+    const mismatchOutcomes = [];
+    for (const [noteId, targetId, flag] of [["wrong-string-flag", "only-number", false], ["wrong-number-flag", "only-string", true]]) {
+      await beginTransaction(context.transactionB, "C1", `identity-${noteId}`);
+      const sql = `insert into public.notes
+        (user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+        values ($1,$2,false,clock_timestamp(),clock_timestamp(),'identity','','[]'::jsonb,false,'tasks',$3,$4)`;
+      const outcome = await queryEvidence(context.transactionB, "C1", `identity-${noteId}`, "attempt mismatched strict ID identity", sql, [context.userId, noteId, targetId, flag]);
+      await finishTransaction(context, context.transactionB, "C1", `identity-${noteId}`, outcome);
+      mismatchOutcomes.push({ note_id: noteId, target_id: targetId, id_is_number: flag, sqlstate: outcome.ok ? null : outcome.error?.code ?? null });
+    }
+    const identityState = await successfulQuery(context.observer, "C1", "postcondition", "read strict ID identity notes", "select id, linked_entity_id, linked_entity_id_is_number from public.notes where user_id = $1 order by id", [context.userId]);
+    const integrity = {
+      user_a: await readReferentialIntegrity(context, "C1", context.userId),
+      user_b: await readReferentialIntegrity(context, "C1", otherUserId),
+    };
+    evidence("C1", "strict_id_identity_result", { valid_number_and_string_share_text: identityState.rows.filter((row) => ["number-42-note", "string-42-note"].includes(row.id)), mismatches: mismatchOutcomes });
+    requireInvariant(mismatchOutcomes.every((item) => item.sqlstate === "23503")
+      && identityState.rows.some((row) => row.id === "number-42-note" && row.linked_entity_id === "42" && row.linked_entity_id_is_number === true)
+      && identityState.rows.some((row) => row.id === "string-42-note" && row.linked_entity_id === "42" && row.linked_entity_id_is_number === false)
+      && !identityState.rows.some((row) => ["wrong-string-flag", "wrong-number-flag"].includes(row.id)),
+    "Numeric and string IDs were not matched by the strict (text, is_number) identity", { rows: identityState.rows, mismatches: mismatchOutcomes });
+    return { status: "PASS", reason: "Different users with the same target text did not block each other; numeric and string identities remained distinct.", details: { cross_user_blocking_pids: rowB?.blocking_pids ?? [], mismatches: mismatchOutcomes, integrity } };
+  } finally {
+    await cleanupScenario(context);
+  }
+});
+
+const referenceRaceCases = Object.freeze([
+  "parent-task-insert", "parent-task-update",
+  "project-task-insert", "project-task-update",
+  "goal-task-insert", "goal-task-update",
+  "project-finance-insert", "project-finance-update",
+]);
+
+async function runForeignKeyDeleteRace(scenario, variant) {
+  let context;
+  try {
+    context = await openScenario(scenario);
+    await addUser(context, scenario);
+    const targetId = `${variant}-target`;
+    const oldId = `${variant}-old`;
+    const targetType = variant.startsWith("parent-task") ? "tasks" : variant.startsWith("goal") ? "goals" : "projects";
+    await addEntity(context, scenario, targetType, targetId);
+    if (variant.endsWith("update")) {
+      await addEntity(context, scenario, targetType, oldId);
+      if (variant.startsWith("parent-task")) {
+        await addTasks(context, scenario, [{ id: `${variant}-child`, parentId: oldId }]);
+      } else if (variant.startsWith("project-task")) {
+        await addTasks(context, scenario, [{ id: `${variant}-child`, projectId: oldId }]);
+      } else if (variant.startsWith("goal-task")) {
+        await addTasks(context, scenario, [{ id: `${variant}-child`, goalId: oldId }]);
+      } else {
+        await addFinance(context, scenario, `${variant}-row`, oldId);
+      }
+    }
+
+    let write;
+    if (variant === "parent-task-insert") {
+      const task = buildTaskInsert(context.userId, [{ id: `${variant}-child`, parentId: targetId }]);
+      write = { label: "insert child Task referencing deleted parent", ...task };
+    } else if (variant === "parent-task-update") {
+      write = {
+        label: "update child Task to deleted parent",
+        sql: "update public.tasks set parent_task_id = $3, parent_task_id_is_number = false where user_id = $1 and id = $2 and id_is_number = false returning id",
+        params: [context.userId, `${variant}-child`, targetId],
+      };
+    } else if (variant === "project-task-insert") {
+      const task = buildTaskInsert(context.userId, [{ id: `${variant}-child`, projectId: targetId }]);
+      write = { label: "insert Task referencing deleted Project", ...task };
+    } else if (variant === "project-task-update") {
+      write = {
+        label: "update Task to deleted Project",
+        sql: "update public.tasks set project_id = $3, project_id_is_number = false where user_id = $1 and id = $2 and id_is_number = false returning id",
+        params: [context.userId, `${variant}-child`, targetId],
+      };
+    } else if (variant === "goal-task-insert") {
+      const task = buildTaskInsert(context.userId, [{ id: `${variant}-child`, goalId: targetId }]);
+      write = { label: "insert Task referencing deleted Goal", ...task };
+    } else if (variant === "goal-task-update") {
+      write = {
+        label: "update Task to deleted Goal",
+        sql: "update public.tasks set goal_id = $3, goal_id_is_number = false where user_id = $1 and id = $2 and id_is_number = false returning id",
+        params: [context.userId, `${variant}-child`, targetId],
+      };
+    } else if (variant === "project-finance-insert") {
+      write = {
+        label: "insert Finance referencing deleted Project",
+        sql: `insert into public.finance (user_id,id,id_is_number,created_at,updated_at,type,amount_minor,currency,description,occurred_at,project_id,project_id_is_number)
+          values ($1,'${variant}-row',false,clock_timestamp(),clock_timestamp(),'expense',1,'VND','race',clock_timestamp(),$2,false)`,
+        params: [context.userId, targetId],
+      };
+    } else {
+      write = {
+        label: "update Finance to deleted Project",
+        sql: "update public.finance set project_id = $3, project_id_is_number = false where user_id = $1 and id = $2 and id_is_number = false returning id",
+        params: [context.userId, `${variant}-row`, targetId],
+      };
+    }
+
+    await beginTransaction(context.transactionA, scenario, "A");
+    const deleteSql = `delete from public.${entityTables[targetType]} where user_id = $1 and id = $2 and id_is_number = false returning id`;
+    evidence(scenario, "transaction_schedule", {
+      subcase: variant,
+      step_1: `A deletes ${targetType} target; no child or Finance row references it yet`,
+      step_2: `B ${write.label} while A holds DELETE uncommitted`,
+      transaction_a_sql: deleteSql,
+      transaction_a_application_name: context.transactionA.application_name,
+      transaction_a_pid: context.transactionA.processID,
+      transaction_b_sql: write.sql,
+      transaction_b_application_name: context.transactionB.application_name,
+    });
+    const deleteResult = await successfulQuery(context.transactionA, scenario, "A", `A deletes ${targetType} target`, deleteSql, [context.userId, targetId]);
+    requireEvidence(deleteResult.rowCount === 1, "A did not delete exactly one reference target");
+    await beginTransaction(context.transactionB, scenario, "B");
+    const attempt = launchQuery(context, context.transactionB, scenario, "B", write.label, write.sql, write.params);
+    const blocked = await waitForLockState(
+      context,
+      scenario,
+      `B reference write waits for A ${targetType} DELETE (${variant})`,
+      [context.transactionA.application_name, context.transactionB.application_name],
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
+      2500,
+    );
+    const commitA = await queryEvidence(context.transactionA, scenario, "A", `commit ${targetType} DELETE`, "commit");
+    const outcome = await attempt;
+    await finishTransaction(context, context.transactionB, scenario, "B", outcome);
+    const targetState = await successfulQuery(context.observer, scenario, "postcondition", "check deleted reference target", `select count(*)::integer as target_count from public.${entityTables[targetType]} where user_id = $1 and id = $2 and id_is_number = false`, [context.userId, targetId]);
+    const integrity = await readReferentialIntegrity(context, scenario);
+    evidence(scenario, "race_outcomes", {
+      subcase: variant,
+      target_type: targetType,
+      transaction_a_sqlstate: commitA.ok ? null : commitA.error?.code ?? null,
+      transaction_b_sqlstate: outcome.ok ? null : outcome.error?.code ?? null,
+      blocked_lock_state_observed: Boolean(blocked),
+      target_state: targetState.rows[0],
+      referential_integrity: integrity,
+    });
+    requireInvariant(commitA.ok && targetState.rows[0].target_count === 0, "Target DELETE did not remain committed", { target_state: targetState.rows[0] });
+    if (!blocked) return { status: "INCONCLUSIVE", reason: "The actual foreign-key wait was not observed through pg_stat_activity/pg_locks/pg_blocking_pids.", details: { sqlstate: outcome.ok ? null : outcome.error?.code } };
+    if (!outcome.ok && outcome.error?.code === "40P01") return { status: "FAIL", reason: "Reference write race reproduced SQLSTATE 40P01.", details: { variant, integrity } };
+    requireInvariant(!outcome.ok && outcome.error?.code === "23503", "Reference write did not fail with the expected foreign-key SQLSTATE 23503", { variant, sqlstate: outcome.ok ? null : outcome.error?.code });
+    return { status: "PASS", reason: "Target DELETE and child/reference write were observed blocking; after DELETE commit the write failed with 23503 and no orphan remained.", details: { variant, sqlstate: outcome.error.code, integrity } };
+  } finally {
+    await cleanupScenario(context);
+  }
+}
+
+registerScenario("R1", "Parent Task, Project, Goal, and Finance reference delete races", async () => {
+  const results = [];
+  for (const variant of referenceRaceCases) {
+    results.push(await captureSubcase("R1", variant, () => runForeignKeyDeleteRace("R1", variant)));
+  }
+  return aggregateSubcases(results, "All parent/Project/Goal/Finance reference races were observed and ended without orphan references.");
+});
 
 registerScenario("B1", "Concurrent UPDATE on different tasks of one user", async () => {
   let context;
@@ -770,7 +1348,104 @@ registerScenario("B3", "Multi-row INSERT: self, two-node, three-node, and concur
   }
 });
 
-test("A1–B3 scenario summary", () => {
+registerScenario("B4", "Overlapping multi-statement dependency graph updates", async () => {
+  let context;
+  try {
+    context = await openScenario("B4");
+    await addUser(context, "B4");
+    await addTasks(context, "B4", [
+      { id: "cycle-a" }, { id: "cycle-b" },
+      { id: "independent-a" }, { id: "independent-b" },
+      { id: "tail-a" }, { id: "tail-b" },
+    ]);
+
+    await beginTransaction(context.transactionA, "B4", "A");
+    const firstA = "update public.tasks set parent_task_id = 'cycle-b', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-a' and id_is_number = false returning id";
+    evidence("B4", "transaction_schedule", {
+      step_1: "A statement 1 sets cycle-a -> cycle-b and holds the per-user dependency advisory lock",
+      transaction_a_sql: firstA,
+      transaction_a_application_name: context.transactionA.application_name,
+      transaction_a_pid: context.transactionA.processID,
+    });
+    const outcomeA1 = await successfulQuery(context.transactionA, "B4", "A", "A statement 1 updates cycle-a", firstA, [context.userId]);
+    requireEvidence(outcomeA1.rowCount === 1, "B4 A statement 1 did not update cycle-a");
+
+    await beginTransaction(context.transactionB, "B4", "B");
+    const firstB = "update public.tasks set parent_task_id = 'independent-b', parent_task_id_is_number = false where user_id = $1 and id = 'independent-a' and id_is_number = false returning id";
+    evidence("B4", "transaction_schedule", {
+      step_2: "B statement 1 starts while A is open and waits on A's same-user advisory lock",
+      transaction_b_sql: firstB,
+      transaction_b_application_name: context.transactionB.application_name,
+      transaction_b_pid: context.transactionB.processID,
+    });
+    const pendingB1 = launchQuery(context, context.transactionB, "B4", "B", "B statement 1 updates independent edge", firstB, [context.userId]);
+    const blocked = await waitForLockState(
+      context,
+      "B4",
+      "B statement 1 waits on A dependency graph lock",
+      [context.transactionA.application_name, context.transactionB.application_name],
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
+        && activity(snapshot, context.transactionB.application_name)?.wait_event === "advisory"
+        && hasAdvisoryLock(snapshot, context.transactionA.application_name, true)
+        && hasAdvisoryLock(snapshot, context.transactionB.application_name, false),
+      2500,
+    );
+
+    const secondA = "update public.tasks set parent_task_id = 'tail-b', parent_task_id_is_number = false where user_id = $1 and id = 'tail-a' and id_is_number = false returning id";
+    evidence("B4", "transaction_schedule", { step_3: "A statement 2 runs while B statement 1 is proven blocked", transaction_a_sql: secondA });
+    const outcomeA2 = await successfulQuery(context.transactionA, "B4", "A", "A statement 2 updates tail edge", secondA, [context.userId]);
+    requireEvidence(outcomeA2.rowCount === 1, "B4 A statement 2 did not update tail-a");
+    const commitA = await queryEvidence(context.transactionA, "B4", "A", "commit both A graph updates", "commit");
+    const outcomeB1 = await pendingB1;
+    evidence("B4", "transaction_schedule", { step_4: "After A COMMIT, B statement 1 completes; B statement 2 attempts the reverse edge and must be rejected", transaction_b_sql: "update public.tasks set parent_task_id = 'cycle-a', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-b' and id_is_number = false returning id" });
+    const secondB = await queryEvidence(
+      context.transactionB,
+      "B4",
+      "B",
+      "B statement 2 attempts cycle-b -> cycle-a",
+      "update public.tasks set parent_task_id = 'cycle-a', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-b' and id_is_number = false returning id",
+      [context.userId],
+    );
+    await finishTransaction(context, context.transactionB, "B4", "B", secondB);
+    const graphRows = await successfulQuery(context.observer, "B4", "postcondition", "read final dependency graph edges", "select id, parent_task_id from public.tasks where user_id = $1 order by id", [context.userId]);
+    const graphCheck = await queryEvidence(context.observer, "B4", "postcondition", "assert dependency graph remains acyclic", "select private.assert_task_graph_acyclic($1::uuid)", [context.userId]);
+    const integrity = await readReferentialIntegrity(context, "B4");
+    const expected = [
+      { id: "cycle-a", parent_task_id: "cycle-b" },
+      { id: "cycle-b", parent_task_id: null },
+      { id: "independent-a", parent_task_id: "independent-b" },
+      { id: "independent-b", parent_task_id: null },
+      { id: "tail-a", parent_task_id: "tail-b" },
+      { id: "tail-b", parent_task_id: null },
+    ];
+    evidence("B4", "data_integrity_result", {
+      a_statement_count: 2,
+      b_statement_count: 2,
+      b_first_statement_sqlstate: outcomeB1.ok ? null : outcomeB1.error?.code ?? null,
+      b_second_statement_sqlstate: secondB.ok ? null : secondB.error?.code ?? null,
+      lock_wait_observed: Boolean(blocked),
+      graph_rows: graphRows.rows,
+      graph_is_acyclic: graphCheck.ok,
+      referential_integrity: integrity,
+    });
+    requireInvariant(commitA.ok && outcomeB1.ok && outcomeB1.result.rowCount === 1
+      && !secondB.ok && secondB.error?.code === "23514"
+      && graphCheck.ok && JSON.stringify(graphRows.rows) === JSON.stringify(expected),
+    "B4 did not serialize both multi-statement transactions and reject only the cycle-closing statement", {
+      lock_wait_observed: Boolean(blocked),
+      b_statement_1_sqlstate: outcomeB1.ok ? null : outcomeB1.error?.code,
+      b_statement_2_sqlstate: secondB.ok ? null : secondB.error?.code,
+      expected,
+      actual: graphRows.rows,
+    });
+    requireEvidence(blocked, "B4 did not observe B waiting on A through pg_stat_activity, pg_locks, and pg_blocking_pids");
+    return { status: "PASS", reason: "Both transactions ran two graph UPDATE statements; B serialized behind A and its cycle-closing statement failed with 23514.", details: { b_statement_2_sqlstate: secondB.error.code, graph_rows: graphRows.rows } };
+  } finally {
+    await cleanupScenario(context);
+  }
+});
+
+test("A1–B4 plus expanded concurrency scenario summary", () => {
   const summary = [...reports.entries()].map(([id, result]) => ({ id, status: result.status, reason: result.reason }));
   const inconclusive = summary.filter((item) => item.status === "INCONCLUSIVE");
   const failures = summary.filter((item) => item.status === "FAIL");

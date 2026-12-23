@@ -66,7 +66,7 @@ export function parseScenarioEvidence(jsonl, stepOutcome) {
       }
     } catch {}
   }
-  const ids = ["A1", "A2", "B1", "B2", "B3"];
+  const ids = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1", "R1"];
   const scenarios = Object.fromEntries(ids.map((id) => {
     const observed = summary?.find((item) => item.id === id)?.status;
     if (!stepOutcome || stepOutcome === "skipped") return [id, RESULT.NOT_RUN];
@@ -84,6 +84,37 @@ export function parseScenarioEvidence(jsonl, stepOutcome) {
   return { scenarios, classification };
 }
 
+export function parseConcurrencyDetails(jsonl) {
+  const subscenarios = [];
+  const sqlstates = [];
+  const collect = (scenario, label, value, path = []) => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, item] of Object.entries(value)) {
+      const nextPath = [...path, key];
+      if (/sqlstate/i.test(key) && (typeof item === "string" || item === null)) {
+        sqlstates.push(`${scenario}${label ? ` ${label}` : ""} ${nextPath.join(".")}=${item ?? "none"}`);
+      } else if (item && typeof item === "object") {
+        collect(scenario, label, item, nextPath);
+      }
+    }
+  };
+
+  for (const line of jsonl.split(/\r?\n/)) {
+    if (!line) continue;
+    try {
+      const item = JSON.parse(line);
+      const label = item.subcase ?? item.subscenario ?? item.transaction ?? "";
+      if (item.event === "subscenario_result") {
+        subscenarios.push(`${item.scenario} ${item.subcase}: ${item.status}`);
+      }
+      if (["race_outcomes", "data_integrity_result", "cycle_insert_result", "strict_id_identity_result"].includes(item.event)) {
+        collect(item.scenario, label, item);
+      }
+    } catch {}
+  }
+  return { subscenarios, sqlstates };
+}
+
 export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection, cleanup }) {
   const log = runtime.log ?? "";
   const assertions = matchValue(log, /PASS: (\d+) native PostgreSQL assertions/);
@@ -91,6 +122,7 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
     ? (stepOutcome === "skipped" ? RESULT.NOT_RUN : RESULT.INCONCLUSIVE)
     : RESULT.PASS;
   const scenarios = parseScenarioEvidence(runtime.evidence ?? "", stepOutcome);
+  const details = parseConcurrencyDetails(runtime.evidence ?? "");
   const remaining = runtime.remaining ?? "NOT VERIFIED";
   return [
     "# PostgreSQL 17 native CI evidence",
@@ -101,7 +133,10 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
     `- Native fresh/legacy/concurrency job step: ${stepResult(stepOutcome)}`,
     `- Native PostgreSQL SQL assertions reported by runtime: ${assertions} (${sqlResult})`,
     ...Object.entries(scenarios.scenarios).map(([id, result]) => `- ${id}: ${result}`),
+    ...details.subscenarios.map((line) => `- ${line}`),
+    `- Observed SQLSTATEs: ${details.sqlstates.length ? details.sqlstates.join("; ") : (stepOutcome === "skipped" ? "NOT RUN" : "NOT OBSERVED")}`,
     `- A1/A2 classification: ${scenarios.classification}`,
+    `- Expanded A3/A4/A5/B4 coverage: ${[scenarios.scenarios.A3, scenarios.scenarios.A4, scenarios.scenarios.A5, scenarios.scenarios.B4].join(" / ")}`,
     `- Failure-injection cleanup step: ${stepResult(failureInjection)}`,
     `- Post-run scratch database count: ${remaining} (cleanup step ${stepResult(cleanup)})`,
     "- Database provenance: job-installed PostgreSQL bound to loopback; connection URL omitted.",
@@ -113,6 +148,7 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
   const pgTap = parsePgTapEvidence(runtime.log ?? "", tests);
   const http = parseHttpEvidence(runtime.log ?? "", tests);
   const scenarios = parseScenarioEvidence(runtime.evidence ?? "", tests);
+  const details = parseConcurrencyDetails(runtime.evidence ?? "");
   const httpDetail = http.coverage.length
     ? http.coverage.join(" | ")
     : http.result === RESULT.NOT_RUN
@@ -135,7 +171,10 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     `- HTTP fixture cleanup: ${http.cleanup}`,
     `- Combined Auth/concurrency/HTTP runtime step: ${stepResult(tests)}`,
     ...Object.entries(scenarios.scenarios).map(([id, result]) => `- ${id}: ${result}`),
+    ...details.subscenarios.map((line) => `- ${line}`),
+    `- Observed SQLSTATEs: ${details.sqlstates.length ? details.sqlstates.join("; ") : (tests === "skipped" ? "NOT RUN" : "NOT OBSERVED")}`,
     `- A1/A2 classification: ${scenarios.classification}`,
+    `- Expanded A3/A4/A5/B4 coverage: ${[scenarios.scenarios.A3, scenarios.scenarios.A4, scenarios.scenarios.A5, scenarios.scenarios.B4].join(" / ")}`,
     `- Local stack shutdown: ${stepResult(stop)}`,
     "",
   ];

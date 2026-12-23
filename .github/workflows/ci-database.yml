@@ -177,8 +177,12 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: env-06-2-native-evidence-${{ github.run_id }}
-          path: ${{ runner.temp }}/ci-evidence/native.md
-          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ci-evidence/native.md
+            ${{ runner.temp }}/native-runtime.log
+            ${{ runner.temp }}/native-concurrency-evidence.jsonl
+            ${{ runner.temp }}/native-scratch-remaining.txt
+          if-no-files-found: warn
           retention-days: 14
 
   supabase-local:
@@ -329,6 +333,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: env-06-2-supabase-evidence-${{ github.run_id }}
-          path: ${{ runner.temp }}/ci-evidence/supabase-local.md
-          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ci-evidence/supabase-local.md
+            ${{ runner.temp }}/supabase-runtime.log
+            ${{ runner.temp }}/local-concurrency-evidence.jsonl
+          if-no-files-found: warn
           retention-days: 14
