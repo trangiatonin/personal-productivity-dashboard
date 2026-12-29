@@ -351,7 +351,7 @@ async function cleanupScenario(context) {
   const appNames = context.connections.map((connection) => connection.application_name);
   try {
     const active = await context.observer.query(
-      "select pid, application_name from pg_stat_activity where application_name = any($1::text[]) and state = 'active'",
+      "select pid, application_name from pg_stat_activity where application_name = any($1::text[]) and state = 'active' and pid <> pg_backend_pid()",
       [appNames],
     );
     for (const row of active.rows) {

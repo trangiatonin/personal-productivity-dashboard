@@ -285,14 +285,17 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
   await db.query(`insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
     values($1,$2,false,now(),now(),'matrix update','','[]'::jsonb,false,'tasks',$3,false)`, [userA, updateId, targetIds.tasks]);
   for (const caseItem of cases) {
+    const before = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, updateId]);
     const params = [caseItem.type, caseItem.id, caseItem.flag, userA, updateId];
     const write = await outcome(db, "update public.notes set linked_entity_type=$1,linked_entity_id=$2,linked_entity_id_is_number=$3 where user_id=$4 and id=$5 and id_is_number=false", params);
     const state = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, updateId]);
     const accepted = write.ok;
     const expectedAccepted = caseItem.valid;
-    const expectedState = accepted ? { linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag }
-      : { linked_entity_type: "tasks", linked_entity_id: targetIds.tasks, linked_entity_id_is_number: false };
-    const postcondition = state.rowCount === 1 && Object.entries(expectedState).every(([key, value]) => state.rows[0][key] === value);
+    const expectedState = accepted
+      ? { linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag }
+      : before.rows[0];
+    const postcondition = before.rowCount === 1 && state.rowCount === 1
+      && Object.entries(expectedState).every(([key, value]) => state.rows[0][key] === value);
     const item = {
       operation: "UPDATE",
       case: caseItem.name,
@@ -302,6 +305,7 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
       expected: expectedAccepted ? "accepted" : "rejected",
       actual: accepted ? "accepted" : "rejected",
       sqlstate: write.sqlstate,
+      pre_update_state: before.rows[0],
       persisted_state: state.rows[0],
       postcondition,
     };
