@@ -283,6 +283,17 @@ function scenarioHarnessStatus(scenarios) {
   return RESULT.PASS;
 }
 
+export function scenarioCleanupEvidenceComplete(events, stepOutcome) {
+  if (stepOutcome === "skipped") return true;
+  if (!stepOutcome) return false;
+  return SCENARIO_IDS.every((id) => {
+    const openedContexts = events.filter((item) => item.scenario === id && item.event === "connection_identity").length;
+    const expectedCleanups = Math.max(1, openedContexts);
+    const cleanups = events.filter((item) => item.scenario === id && item.event === "cleanup_complete");
+    return cleanups.length === expectedCleanups && cleanups.every((item) => item.status === RESULT.PASS);
+  });
+}
+
 function prototypeHarnessStatus(pocEvidence, stepOutcome) {
   if (!stepOutcome || stepOutcome === "skipped") return RESULT.NOT_RUN;
   const parsed = parseJsonlEvidence(pocEvidence);
@@ -317,10 +328,7 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
   const legacyCleanup = runtimeEvents.findLast((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_cleanup");
   const legacyAuthEvidenceComplete = stepOutcome === "skipped" || (legacyResult && legacyCleanup?.status === RESULT.PASS);
   const scenarioCleanups = runtimeEvents.filter((item) => SCENARIO_IDS.includes(item.scenario) && item.event === "cleanup_complete");
-  const scenarioCleanupComplete = stepOutcome === "skipped" || SCENARIO_IDS.every((id) => {
-    const records = scenarioCleanups.filter((item) => item.scenario === id);
-    return records.length === 1 && records[0].status === RESULT.PASS;
-  });
+  const scenarioCleanupComplete = scenarioCleanupEvidenceComplete(runtimeEvents, stepOutcome);
   const scenarioExecution = scenarioHarnessStatus(scenarios);
   const baseline = classifyBaselineInvariants({ concurrency: runtime?.evidence ?? "", nativePoc: pocEvidence, stepOutcome });
   const prototype = classifyPrototypeCorrectness(pocEvidence, architecturePocOutcome);
@@ -387,10 +395,7 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
   const prototypeHarness = prototypeHarnessStatus(httpPoc, httpPocOutcome);
   const runtimeEvents = parseJsonlEvidence(runtime?.evidence ?? "").events;
   const scenarioCleanups = runtimeEvents.filter((item) => SCENARIO_IDS.includes(item.scenario) && item.event === "cleanup_complete");
-  const scenarioCleanupComplete = tests === "skipped" || SCENARIO_IDS.every((id) => {
-    const records = scenarioCleanups.filter((item) => item.scenario === id);
-    return records.length === 1 && records[0].status === RESULT.PASS;
-  });
+  const scenarioCleanupComplete = scenarioCleanupEvidenceComplete(runtimeEvents, tests);
   const scenarioExecution = scenarioHarnessStatus(scenarios);
   const cleanup = http.cleanup.startsWith("PASS") ? RESULT.PASS : http.cleanup === "NOT OBSERVED" ? RESULT.INCONCLUSIVE : RESULT.FAIL;
   const evidenceComplete = details.complete && scenarios.summaryComplete && scenarioCleanupComplete

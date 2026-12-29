@@ -13,6 +13,7 @@ import {
   parseJsonlEvidence,
   parsePgTapEvidence,
   parseScenarioEvidence,
+  scenarioCleanupEvidenceComplete,
 } from "./evidence.mjs";
 
 const scenarioIds = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1", "R1"];
@@ -103,6 +104,23 @@ test("runtime interruption, incomplete evidence, and cleanup failure cannot pass
   const malformedScenario = parseScenarioEvidence('{"scenario":"SUMMARY","event":"scenario_status_summary","scenarios":[]}', "success");
   assert.equal(malformedScenario.summaryComplete, false);
   assert.equal(malformedScenario.classification, "INCONCLUSIVE");
+});
+
+test("scenario cleanup evidence accounts for every opened subscenario connection", () => {
+  const events = scenarioIds.flatMap((scenario) => [
+    { scenario, event: "connection_identity" },
+    { scenario, event: "cleanup_complete", status: "PASS" },
+  ]);
+  events.push(
+    { scenario: "A3", event: "connection_identity" },
+    { scenario: "A3", event: "cleanup_complete", status: "PASS" },
+    { scenario: "A3", event: "connection_identity" },
+    { scenario: "A3", event: "cleanup_complete", status: "PASS" },
+  );
+  assert.equal(scenarioCleanupEvidenceComplete(events, "failure"), true);
+  assert.equal(scenarioCleanupEvidenceComplete(events.slice(0, -1), "failure"), false);
+  assert.equal(scenarioCleanupEvidenceComplete(events.map((item, index) => index === 3 ? { ...item, status: "FAIL" } : item), "failure"), false);
+  assert.equal(scenarioCleanupEvidenceComplete([], "skipped"), true);
 });
 
 test("known baseline failures can produce reliable harness PASS while the final database gate remains FAIL", () => {
