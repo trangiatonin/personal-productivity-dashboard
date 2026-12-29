@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { cleanupRegisteredAuthUsers } from "./auth-fixtures.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry } from "./auth-fixtures.mjs";
+import { NOTE_NULL_MATRIX, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
 import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
@@ -16,6 +17,7 @@ const { Client } = pg;
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const evidencePath = process.env.PPD_POC_HTTP_EVIDENCE_LOG;
 const failures = [];
+const baselineFindings = [];
 let assertions = 0;
 
 function evidence(event, detail = {}) {
@@ -27,7 +29,7 @@ function evidence(event, detail = {}) {
 function check(label, condition, detail = {}) {
   const status = condition ? "PASS" : "FAIL";
   assertions += 1;
-  evidence("assertion", { assertion_status: status, label, ...detail });
+  evidence("assertion", { status, assertion_status: status, label, ...detail });
   if (!condition) failures.push(label);
   return condition;
 }
@@ -48,16 +50,66 @@ async function request(baseUrl, key, bearer, path, { method = "GET", body, prefe
 }
 
 async function createLoginUser(baseUrl, anonKey, serviceKey, email, password, registry) {
-  const created = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users", {
-    method: "POST", body: { email, password, email_confirm: true },
+  const createdUser = await createAndRegisterAuthUser({
+    registry,
+    email,
+    create: async () => {
+      const created = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users", {
+        method: "POST", body: { email, password, email_confirm: true },
+      });
+      if (created.response.status !== 200) throw new Error(`Local Auth fixture creation returned HTTP ${created.response.status}.`);
+      const user = created.value?.user ?? created.value;
+      if (!user?.id) throw new Error("Local Auth fixture creation response did not include a user ID.");
+      return { id: user.id, email: user.email ?? email };
+    },
+    reconcile: async ({ email: exactEmail }) => {
+      const list = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100");
+      if (list.response.status !== 200) throw new Error(`Current-run Auth reconciliation returned HTTP ${list.response.status}.`);
+      const users = Array.isArray(list.value) ? list.value : list.value?.users;
+      if (!Array.isArray(users)) throw new Error("Current-run Auth reconciliation returned no user inventory.");
+      return users.filter((user) => user.email === exactEmail);
+    },
+    login: async () => {
+      const login = await request(baseUrl, anonKey, null, "/auth/v1/token?grant_type=password", { method: "POST", body: { email, password } });
+      if (login.response.status !== 200 || !login.value?.access_token) throw new Error(`Local Auth login returned HTTP ${login.response.status}.`);
+      return login.value;
+    },
   });
-  if (created.response.status !== 200) throw new Error(`Local Auth fixture creation returned HTTP ${created.response.status}.`);
-  const user = created.value?.user ?? created.value;
-  if (!user?.id) throw new Error("Local Auth fixture creation returned no user ID.");
-  registry.push(user.id);
-  const login = await request(baseUrl, anonKey, null, "/auth/v1/token?grant_type=password", { method: "POST", body: { email, password } });
-  if (login.response.status !== 200 || !login.value?.access_token) throw new Error(`Local Auth login returned HTTP ${login.response.status}.`);
-  return { id: user.id, token: login.value.access_token, email };
+  return { id: createdUser.id, token: createdUser.token, email };
+}
+
+async function authUsersForMarker(baseUrl, serviceKey, marker) {
+  const response = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100");
+  if (response.response.status !== 200) throw new Error(`Auth fixture inventory returned HTTP ${response.response.status}.`);
+  const users = Array.isArray(response.value) ? response.value : response.value?.users;
+  if (!Array.isArray(users)) throw new Error("Auth fixture inventory did not return a user list.");
+  return users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${marker}-`));
+}
+
+async function fixtureCollections(db, userId) {
+  const tables = ["tasks", "habits", "goals", "notes", "finance", "projects"];
+  const select = tables.map((table) => `(select count(*)::integer from public.${table} where user_id=$1) as ${table}`).join(",");
+  const result = await db.query(`select ${select}`, [userId]);
+  return result.rows[0];
+}
+
+async function verifyAuthFixtureDeleted(baseUrl, serviceKey, db, userId) {
+  const auth = await request(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users/${userId}`);
+  const collectionCounts = await fixtureCollections(db, userId);
+  return auth.response.status === 404 && Object.values(collectionCounts).every((count) => Number(count) === 0);
+}
+
+function recordBaselineFinding(id, acceptedInvalid, details) {
+  const item = {
+    id,
+    status: acceptedInvalid ? "FAIL" : "PASS",
+    expected: "Malformed and dangling Note links are rejected; rejected writes do not persist.",
+    actual: acceptedInvalid ? "At least one invalid Note reference was accepted and committed." : "All observed invalid Note references were rejected.",
+    ...details,
+  };
+  baselineFindings.push(item);
+  evidence("baseline_finding", item);
+  return item;
 }
 
 function rest(table, filters = {}, select = "*") {
@@ -76,6 +128,75 @@ async function waitForTable(baseUrl, serviceKey, table) {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
   } while (Date.now() < deadline);
   return result;
+}
+
+async function runNoteNullMatrix({ apiUrl, anonKey, user, suffix, targetIds, db }) {
+  const cases = NOTE_NULL_MATRIX.map((item) => ({
+    ...item,
+    id: item.type === "tasks" && item.id !== null ? targetIds.tasks : item.id,
+  }));
+  const results = [];
+  for (const caseItem of cases) {
+    const noteId = `null-insert-${suffix}-${results.length}`;
+    const response = await request(apiUrl, anonKey, user.token, "/rest/v1/notes", {
+      method: "POST",
+      prefer: "return=representation",
+      body: {
+        user_id: user.id, id: noteId, id_is_number: false,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        title: "matrix", content: "", tags: [], is_pinned: false,
+        linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag,
+      },
+    });
+    const persisted = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, noteId]);
+    const accepted = response.response.status === 201;
+    const postcondition = accepted ? persisted.rowCount === 1 : persisted.rowCount === 0;
+    results.push({
+      operation: "INSERT", case: caseItem.name, expected: caseItem.valid ? "accepted" : "rejected",
+      actual: accepted ? "accepted" : "rejected", http_status: response.response.status,
+      sqlstate: response.value?.code ?? null, persisted_row_count: persisted.rowCount, postcondition,
+      linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag,
+    });
+    if (accepted && !caseItem.valid) await db.query("delete from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, noteId]);
+  }
+
+  const updateId = `null-update-${suffix}`;
+  await db.query(`insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+    values($1,$2,false,now(),now(),'matrix','','[]'::jsonb,false,'tasks',$3,false)`, [user.id, updateId, targetIds.tasks]);
+  for (const caseItem of cases) {
+    await db.query("update public.notes set linked_entity_type='tasks',linked_entity_id=$1,linked_entity_id_is_number=false where user_id=$2 and id=$3 and id_is_number=false", [targetIds.tasks, user.id, updateId]);
+    const response = await request(apiUrl, anonKey, user.token, rest("notes", { user_id: `eq.${user.id}`, id: `eq.${updateId}`, id_is_number: "eq.false" }), {
+      method: "PATCH", prefer: "return=representation",
+      body: { linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag },
+    });
+    const persisted = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, updateId]);
+    const accepted = response.response.status === 200 && Array.isArray(response.value) && response.value.length === 1;
+    const expectedState = accepted
+      ? { linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag }
+      : { linked_entity_type: "tasks", linked_entity_id: targetIds.tasks, linked_entity_id_is_number: false };
+    const postcondition = persisted.rowCount === 1 && Object.entries(expectedState).every(([key, value]) => persisted.rows[0][key] === value);
+    results.push({
+      operation: "UPDATE", case: caseItem.name, expected: caseItem.valid ? "accepted" : "rejected",
+      actual: accepted ? "accepted" : "rejected", http_status: response.response.status,
+      sqlstate: response.value?.code ?? null, persisted_state: persisted.rows[0], postcondition,
+      linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag,
+    });
+  }
+  await db.query("delete from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, updateId]);
+  const invalidAccepted = results.filter((item) => item.expected === "rejected" && item.actual === "accepted");
+  const complete = results.length === 16 && results.every((item) => item.postcondition);
+  const summary = {
+    expected_case_count: 16,
+    observed_case_count: results.length,
+    accepted_invalid_count: invalidAccepted.length,
+    invalid_cases_accepted: invalidAccepted.map((item) => `${item.operation}: ${item.case}`),
+    postconditions_verified: complete,
+    results,
+  };
+  evidence("baseline_null_matrix_result", summary);
+  recordBaselineFinding("DB-02/CF-01", invalidAccepted.length > 0, summary);
+  check("real PostgREST Note INSERT/UPDATE NULL matrix covered all eight combinations and verified stored state", complete, summary);
+  return summary;
 }
 
 function tableDdl(suffix) {
@@ -136,9 +257,11 @@ async function main() {
   const apiTarget = validateLocalSupabaseApiTarget(apiUrl);
   const databaseTarget = validateDatabaseTestTarget(databaseUrl);
   const db = new Client({ connectionString: databaseUrl, application_name: "ppd-architecture-poc-postgrest" });
-  const registry = [];
+  const registry = createAuthFixtureRegistry(`ppd-poc-${randomUUID()}`);
   let suffix;
   let tablesCreated = false;
+  let runtimeComplete = false;
+  let cleanupStatus = "NOT RUN";
   try {
     await db.connect();
     const identity = await verifyPostgresIdentity(db, databaseTarget);
@@ -146,12 +269,15 @@ async function main() {
     evidence("runtime", { api: `${apiTarget.host}:${apiTarget.port}`, database: identity.database, server_version_num: identity.server_version_num, server_addr: identity.server_addr, supabase_cli: cli, node: process.version, postgrest: "local Supabase bundled service (version reported by local container logs)" });
     check("local target identity is Supabase on loopback/private local container and PostgreSQL 17", identity.server_version_num >= 170000 && identity.server_version_num < 180000);
 
-    const suffixValue = randomUUID().replaceAll("-", "").slice(0, 8);
+    const suffixValue = registry.runMarker.replaceAll("-", "").slice(-8);
     suffix = suffixValue;
+    const usersBefore = await authUsersForMarker(apiUrl, serviceKey, registry.runMarker);
+    evidence("auth_fixture_inventory_before", { run_marker: registry.runMarker, user_ids: usersBefore.map((user) => user.id), count: usersBefore.length });
+    check("unique Auth run marker has no pre-existing fixture users", usersBefore.length === 0, { marker: registry.runMarker, count: usersBefore.length });
     const userAPassword = `${randomUUID()}-Aa9!`;
     const userBPassword = `${randomUUID()}-Aa9!`;
-    const userA = await createLoginUser(apiUrl, anonKey, serviceKey, `poc-a-${suffix}@example.invalid`, userAPassword, registry);
-    const userB = await createLoginUser(apiUrl, anonKey, serviceKey, `poc-b-${suffix}@example.invalid`, userBPassword, registry);
+    const userA = await createLoginUser(apiUrl, anonKey, serviceKey, `${registry.runMarker}-a@example.invalid`, userAPassword, registry);
+    const userB = await createLoginUser(apiUrl, anonKey, serviceKey, `${registry.runMarker}-b@example.invalid`, userBPassword, registry);
 
     const noteId = `poc-note-${suffix}`;
     const now = new Date().toISOString();
@@ -168,22 +294,70 @@ async function main() {
     check("Notes UPDATE returns HTTP 200 and repository fields", updated.response.status === 200 && updated.value?.[0]?.content === "after", { status: updated.response.status, body: updated.value });
 
     const missingLink = await request(apiUrl, anonKey, userA.token, "/rest/v1/notes", { method: "POST", prefer: "return=representation", body: { ...notePayload, id: `missing-${suffix}`, linked_entity_type: "tasks", linked_entity_id: `missing-${suffix}`, linked_entity_id_is_number: false } });
-    check("Notes invalid target retains SQLSTATE 23503 and stable unavailable message", missingLink.response.status >= 400 && expectCode(missingLink, "23503") && /Linked entity is unavailable/.test(missingLink.value?.message ?? ""), { status: missingLink.response.status, code: missingLink.value?.code, message: missingLink.value?.message });
-    const baselineNullBypass = await request(apiUrl, anonKey, userA.token, "/rest/v1/notes", { method: "POST", prefer: "return=representation", body: { ...notePayload, id: `null-bypass-${suffix}`, linked_entity_type: null, linked_entity_id: `dangling-${suffix}`, linked_entity_id_is_number: false } });
-    evidence("baseline_null_match_simple_bypass", { classification: baselineNullBypass.response.status === 201 ? "FAIL" : "PASS", severity: baselineNullBypass.response.status === 201 ? "HIGH" : "NONE", status: baselineNullBypass.response.status, code: baselineNullBypass.value?.code ?? null, body: baselineNullBypass.value });
-
+    const missingLinkState = await db.query("select count(*)::integer as count from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA.id, `missing-${suffix}`]);
+    check("Notes missing target returns HTTP 400 / SQLSTATE 23503 and stores no row", missingLink.response.status === 400 && expectCode(missingLink, "23503") && Number(missingLinkState.rows[0].count) === 0 && /Linked entity is unavailable/.test(missingLink.value?.message ?? ""), { status: missingLink.response.status, code: missingLink.value?.code, persisted_row_count: missingLinkState.rows[0].count, message: missingLink.value?.message });
     const taskIdA = `poc-task-a-${suffix}`;
     const taskIdB = `poc-task-b-${suffix}`;
     for (const [user, token, id] of [[userA, userA.token, taskIdA], [userB, userB.token, taskIdB]]) {
       const task = await request(apiUrl, anonKey, token, "/rest/v1/tasks", { method: "POST", prefer: "return=representation", body: { user_id: user.id, id, id_is_number: false, created_at: now, updated_at: now, title: "POC task", description: "", status: "todo", priority: "low" } });
       check(`Task fixture ${id} INSERT works under owner RLS`, task.response.status === 201 && task.value?.length === 1, { status: task.response.status, code: task.value?.code });
     }
+    const targetIds = { tasks: taskIdA };
+    for (const type of SUPPORTED_NOTE_LINK_TYPES.slice(1)) {
+      const id = `poc-${type}-a-${suffix}`;
+      const payload = type === "goals"
+        ? { user_id: userA.id, id, id_is_number: false, created_at: now, updated_at: now, title: "POC goal", description: "", status: "active" }
+        : { user_id: userA.id, id, id_is_number: false, created_at: now, updated_at: now, name: "POC project", description: "", status: "active" };
+      const target = await request(apiUrl, anonKey, userA.token, `/rest/v1/${type}`, { method: "POST", prefer: "return=representation", body: payload });
+      check(`${type} target fixture INSERT works under owner RLS`, target.response.status === 201 && target.value?.length === 1, { status: target.response.status, code: target.value?.code });
+      targetIds[type] = id;
+    }
+    for (const numeric of [true, false]) {
+      const typed = await request(apiUrl, anonKey, userA.token, "/rest/v1/tasks", {
+        method: "POST", prefer: "return=representation",
+        body: { user_id: userA.id, id: "42", id_is_number: numeric, created_at: now, updated_at: now, title: "Typed identity", description: "", status: "todo", priority: "low" },
+      });
+      check(`numeric/string task identity fixture ${numeric} INSERT works`, typed.response.status === 201 && typed.value?.length === 1, { status: typed.response.status, code: typed.value?.code });
+    }
+    const noncanonical = await request(apiUrl, anonKey, userA.token, "/rest/v1/tasks", {
+      method: "POST", prefer: "return=representation",
+      body: { user_id: userA.id, id: "1.0", id_is_number: true, created_at: now, updated_at: now, title: "Invalid canonical ID", description: "", status: "todo", priority: "low" },
+    });
+    const noncanonicalState = await db.query("select count(*)::integer as count from public.tasks where user_id=$1 and id='1.0' and id_is_number=true", [userA.id]);
+    check("numeric typed task ID rejects noncanonical 1.0 with SQLSTATE 23514 and stores no row", noncanonical.response.status === 400 && expectCode(noncanonical, "23514") && Number(noncanonicalState.rows[0].count) === 0, { http_status: noncanonical.response.status, sqlstate: noncanonical.value?.code, persisted_row_count: noncanonicalState.rows[0].count });
+    const nullMatrix = await runNoteNullMatrix({ apiUrl, anonKey, user: userA, suffix, targetIds, db });
+    const transitionedId = `transition-${suffix}`;
+    const transitionInsert = await request(apiUrl, anonKey, userA.token, "/rest/v1/notes", {
+      method: "POST", prefer: "return=representation",
+      body: { ...notePayload, id: transitionedId, linked_entity_type: "tasks", linked_entity_id: targetIds.tasks, linked_entity_id_is_number: false },
+    });
+    const transitionStatuses = [transitionInsert.response.status];
+    for (const type of SUPPORTED_NOTE_LINK_TYPES.slice(1)) {
+      const transition = await request(apiUrl, anonKey, userA.token, rest("notes", { user_id: `eq.${userA.id}`, id: `eq.${transitionedId}` }), {
+        method: "PATCH", prefer: "return=representation",
+        body: { linked_entity_type: type, linked_entity_id: targetIds[type], linked_entity_id_is_number: false },
+      });
+      transitionStatuses.push(transition.response.status);
+    }
+    const unlink = await request(apiUrl, anonKey, userA.token, rest("notes", { user_id: `eq.${userA.id}`, id: `eq.${transitionedId}` }), {
+      method: "PATCH", prefer: "return=representation",
+      body: { linked_entity_type: null, linked_entity_id: null, linked_entity_id_is_number: null },
+    });
+    transitionStatuses.push(unlink.response.status);
+    const relink = await request(apiUrl, anonKey, userA.token, rest("notes", { user_id: `eq.${userA.id}`, id: `eq.${transitionedId}` }), {
+      method: "PATCH", prefer: "return=representation",
+      body: { linked_entity_type: "tasks", linked_entity_id: "42", linked_entity_id_is_number: true },
+    });
+    transitionStatuses.push(relink.response.status);
+    check("Note link transitions tasks -> goals -> projects -> NULL -> numeric task preserve typed identities", transitionStatuses[0] === 201 && transitionStatuses.slice(1).every((status) => status === 200), { statuses: transitionStatuses, null_matrix_cases: nullMatrix.observed_case_count });
     const crossUser = await request(apiUrl, anonKey, userA.token, "/rest/v1/notes", { method: "POST", prefer: "return=representation", body: { ...notePayload, id: `cross-${suffix}`, linked_entity_type: "tasks", linked_entity_id: taskIdB, linked_entity_id_is_number: false } });
-    check("Cross-user Note target and missing target share SQLSTATE/message", crossUser.response.status >= 400 && expectCode(crossUser, "23503") && crossUser.value?.message === missingLink.value?.message, { status: crossUser.response.status, code: crossUser.value?.code, message: crossUser.value?.message });
+    const crossUserState = await db.query("select count(*)::integer as count from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA.id, `cross-${suffix}`]);
+    check("Cross-user Note target returns HTTP 400 / SQLSTATE 23503 and stores no row", crossUser.response.status === 400 && expectCode(crossUser, "23503") && Number(crossUserState.rows[0].count) === 0, { status: crossUser.response.status, code: crossUser.value?.code, persisted_row_count: crossUserState.rows[0].count, message: crossUser.value?.message });
     const linkedId = `linked-${suffix}`;
     const linked = await request(apiUrl, anonKey, userA.token, "/rest/v1/notes", { method: "POST", prefer: "return=representation", body: { ...notePayload, id: linkedId, linked_entity_type: "tasks", linked_entity_id: taskIdA, linked_entity_id_is_number: false } });
     const deleteTarget = await request(apiUrl, anonKey, userA.token, rest("tasks", { user_id: `eq.${userA.id}`, id: `eq.${taskIdA}` }), { method: "DELETE", prefer: "return=representation" });
-    check("linked Note target DELETE is rejected through real PostgREST", linked.response.status === 201 && deleteTarget.response.status >= 400 && expectCode(deleteTarget, "23503"), { note_status: linked.response.status, target_delete_status: deleteTarget.response.status, code: deleteTarget.value?.code, message: deleteTarget.value?.message });
+    const linkedState = await db.query("select (select count(*)::integer from public.tasks where user_id=$1 and id=$2 and id_is_number=false) as target_count,(select count(*)::integer from public.notes where user_id=$1 and id=$3 and id_is_number=false) as note_count", [userA.id, taskIdA, linkedId]);
+    check("linked Note target DELETE returns HTTP 409 / SQLSTATE 23503 and preserves both rows", linked.response.status === 201 && deleteTarget.response.status === 409 && expectCode(deleteTarget, "23503") && linkedState.rows[0].target_count === 1 && linkedState.rows[0].note_count === 1, { note_status: linked.response.status, target_delete_status: deleteTarget.response.status, code: deleteTarget.value?.code, persisted_state: linkedState.rows[0], message: deleteTarget.value?.message });
 
     const deleted = await request(apiUrl, anonKey, userA.token, rest("notes", { user_id: `eq.${userA.id}`, id: `eq.${noteId}` }), { method: "DELETE", prefer: "return=representation" });
     check("Notes DELETE returns the removed row", deleted.response.status === 200 && deleted.value?.[0]?.id === noteId, { status: deleted.response.status, body: deleted.value });
@@ -196,16 +370,30 @@ async function main() {
     await db.query("select pg_notify('pgrst','reload schema')");
     const ready = await waitForTable(apiUrl, serviceKey, generatedTable);
     check("PostgREST schema cache reload exposes the isolated POC table", ready.response.status === 200, { status: ready.response.status, body: ready.value });
+    const ownerReady = await request(apiUrl, anonKey, userA.token, rest(generatedTable, { user_id: `eq.${userA.id}` }, "id"));
+    check("Authenticated owner confirms the reloaded prototype schema cache", ownerReady.response.status === 200 && Array.isArray(ownerReady.value), { status: ownerReady.response.status, body: ownerReady.value });
     await db.query(`insert into public.${targetTables[0]}(user_id,id,id_is_number) values($1,$2,false)`, [userA.id, "shadow-target"]);
+    await db.query(`insert into public.${targetTables[0]}(user_id,id,id_is_number) values($1,$2,false)`, [userB.id, "cross-target"]);
 
     const generated = await request(apiUrl, anonKey, userA.token, `/rest/v1/${generatedTable}`, { method: "POST", prefer: "return=representation", body: { user_id: userA.id, id: `gen-${suffix}`, id_is_number: false, linked_entity_type: "tasks", linked_entity_id: "shadow-target", linked_entity_id_is_number: false, content: "generated" } });
     const generatedKeys = generated.value?.[0] ? Object.keys(generated.value[0]).sort() : [];
-    check("generated typed columns appear in SELECT * and are synchronized", generated.response.status === 201 && generated.value?.[0]?.task_id === "shadow-target" && generated.value?.[0]?.task_id_is_number === false, { status: generated.response.status, keys: generatedKeys, task_id: generated.value?.[0]?.task_id });
+    const generatedKeysExpected = ["task_id", "task_id_is_number", "goal_id", "goal_id_is_number", "project_id", "project_id_is_number"];
+    check("generated typed columns appear in raw SELECT * and are synchronized", generated.response.status === 201 && generatedKeysExpected.every((key) => generatedKeys.includes(key)) && generated.value?.[0]?.task_id === "shadow-target" && generated.value?.[0]?.task_id_is_number === false, { status: generated.response.status, keys: generatedKeys, task_id: generated.value?.[0]?.task_id });
     const generatedNullBypass = await request(apiUrl, anonKey, userA.token, `/rest/v1/${generatedTable}`, { method: "POST", prefer: "return=representation", body: { user_id: userA.id, id: `gen-null-${suffix}`, id_is_number: false, linked_entity_type: null, linked_entity_id: "dangling", linked_entity_id_is_number: false } });
     check("generated-column prototype rejects null-type MATCH SIMPLE bypass", generatedNullBypass.response.status >= 400 && expectCode(generatedNullBypass, "23514"), { status: generatedNullBypass.response.status, code: generatedNullBypass.value?.code, message: generatedNullBypass.value?.message });
     const directGenerated = await request(apiUrl, anonKey, userA.token, rest(generatedTable, { user_id: `eq.${userA.id}`, id: `eq.gen-${suffix}` }), { method: "PATCH", prefer: "return=representation", body: { task_id: "forged" } });
     evidence("generated_direct_write_response", { status: directGenerated.response.status, code: directGenerated.value?.code ?? null, message: directGenerated.value?.message ?? null, sqlstate: directGenerated.value?.code ?? null });
-    check("PostgREST does not allow direct writes to generated typed key", directGenerated.response.status >= 400, { status: directGenerated.response.status, code: directGenerated.value?.code, message: directGenerated.value?.message });
+    const directGeneratedState = await db.query(`select task_id,task_id_is_number from public.${generatedTable} where user_id=$1 and id=$2 and id_is_number=false`, [userA.id, `gen-${suffix}`]);
+    check("Direct generated-column writes return HTTP 400 / SQLSTATE 428C9 and preserve stored typed key", directGenerated.response.status === 400 && expectCode(directGenerated, "428C9") && directGeneratedState.rows[0]?.task_id === "shadow-target" && directGeneratedState.rows[0]?.task_id_is_number === false, { status: directGenerated.response.status, code: directGenerated.value?.code, stored: directGeneratedState.rows[0], message: directGenerated.value?.message });
+    const crossGenerated = await request(apiUrl, anonKey, userA.token, `/rest/v1/${generatedTable}`, {
+      method: "POST", prefer: "return=representation",
+      body: { user_id: userA.id, id: `gen-cross-${suffix}`, id_is_number: false, linked_entity_type: "tasks", linked_entity_id: "cross-target", linked_entity_id_is_number: false, content: "cross owner" },
+    });
+    const crossGeneratedState = await db.query(`select count(*)::integer as count from public.${generatedTable} where user_id=$1 and id=$2 and id_is_number=false`, [userA.id, `gen-cross-${suffix}`]);
+    check("Generated composite FK rejects cross-user target with HTTP 409 / SQLSTATE 23503 and no row", crossGenerated.response.status === 409 && expectCode(crossGenerated, "23503") && Number(crossGeneratedState.rows[0].count) === 0, { status: crossGenerated.response.status, code: crossGenerated.value?.code, persisted_row_count: crossGeneratedState.rows[0].count });
+    const generatedDelete = await request(apiUrl, anonKey, userA.token, rest(targetTables[0], { user_id: `eq.${userA.id}`, id: "eq.shadow-target", id_is_number: "eq.false" }), { method: "DELETE", prefer: "return=representation" });
+    const generatedDeleteState = await db.query(`select (select count(*)::integer from public.${targetTables[0]} where user_id=$1 and id='shadow-target' and id_is_number=false) as target_count,(select count(*)::integer from public.${generatedTable} where user_id=$1 and id='gen-${suffix}' and id_is_number=false) as note_count`, [userA.id]);
+    check("Generated composite FK RESTRICT rejects target DELETE with HTTP 409 / SQLSTATE 23503 and preserves rows", generatedDelete.response.status === 409 && expectCode(generatedDelete, "23503") && generatedDeleteState.rows[0].target_count === 1 && generatedDeleteState.rows[0].note_count === 1, { status: generatedDelete.response.status, code: generatedDelete.value?.code, state: generatedDeleteState.rows[0] });
     const generatedRls = await request(apiUrl, anonKey, userB.token, rest(generatedTable, { user_id: `eq.${userA.id}` }));
     check("RLS isolates generated prototype table", generatedRls.response.status === 200 && generatedRls.value?.length === 0, { status: generatedRls.response.status, rows: generatedRls.value?.length });
 
@@ -229,6 +417,7 @@ async function main() {
     };
     evidence("application_repository_contract_review", repositoryContract);
     check("current LocalStorage repository/export contract is unchanged by DB-only POC", repositoryContract.backed_by_local_provider && repositoryContract.json_export_reads_repository && repositoryContract.json_import_documented_as_absent, repositoryContract);
+    runtimeComplete = true;
   } finally {
     if (tablesCreated) {
       try {
@@ -244,26 +433,60 @@ async function main() {
           `architecture_poc_tasks_${suffix}`, `architecture_poc_goals_${suffix}`, `architecture_poc_projects_${suffix}`,
         ]]);
         const cleanupOk = residue.rows[0].count === 0;
-        evidence("prototype_tables_cleanup", { suffix, exit_code: cleanupOk ? 0 : 1, remaining: residue.rows[0].count });
+        evidence("prototype_tables_cleanup", { suffix, exit_code: cleanupOk ? 0 : 1, remaining: residue.rows[0].count, status: cleanupOk ? "PASS" : "FAIL" });
         if (!cleanupOk) failures.push("temporary PostgREST prototype tables remain");
       } catch (error) {
         failures.push("temporary PostgREST prototype table cleanup failed");
-        evidence("prototype_tables_cleanup", { suffix, exit_code: 1, message: error.message });
+        evidence("prototype_tables_cleanup", { suffix, exit_code: 1, status: "FAIL", message: error.message });
       }
     }
     const cleanup = await cleanupRegisteredAuthUsers(registry, async (id) => {
       const deleted = await request(apiUrl, serviceKey, serviceKey, `/auth/v1/admin/users/${id}`, { method: "DELETE" });
-      if (deleted.response.status !== 200 && deleted.response.status !== 204) throw new Error(`Auth cleanup returned HTTP ${deleted.response.status}.`);
+      if (deleted.response.status !== 200 && deleted.response.status !== 204 && deleted.response.status !== 404) throw new Error(`Auth cleanup returned HTTP ${deleted.response.status}.`);
+    }, (id) => verifyAuthFixtureDeleted(apiUrl, serviceKey, db, id));
+    const usersAfter = await authUsersForMarker(apiUrl, serviceKey, registry.runMarker);
+    const collectionInventory = await Promise.all(registry.users.map(async (fixture) => ({ id: fixture.id, ...(await fixtureCollections(db, fixture.id)) })));
+    const tablesClean = !tablesCreated || failures.every((failure) => !failure.includes("temporary PostgREST prototype tables"));
+    const authClean = cleanup.failures.length === 0 && cleanup.remaining.length === 0 && usersAfter.length === 0
+      && collectionInventory.every((item) => Object.entries(item).filter(([key]) => key !== "id").every(([, count]) => Number(count) === 0));
+    cleanupStatus = tablesClean && authClean ? "PASS" : "FAIL";
+    evidence("auth_fixture_cleanup", {
+      run_marker: registry.runMarker,
+      created_count: registry.users.length,
+      deleted_count: cleanup.deleted.length,
+      remaining_ids: cleanup.remaining,
+      failure_count: cleanup.failures.length,
+      marker_inventory_after_count: usersAfter.length,
+      collection_inventory: collectionInventory,
+      status: authClean ? "PASS" : "FAIL",
     });
-    evidence("auth_fixture_cleanup", { deleted_count: cleanup.deleted.length, failure_count: cleanup.failures.length });
+    if (!authClean) failures.push("temporary Auth fixture cleanup was not verified");
     if (cleanup.failures.length) failures.push("temporary Auth users were not all deleted");
-    await db.end().catch((error) => {
+    try {
+      await db.end();
+    } catch (error) {
+      cleanupStatus = "FAIL";
       failures.push("PostgREST POC database connection cleanup failed");
       evidence("database_connection_cleanup", { exit_code: 1, message: error.message });
-    });
+    }
   }
-  evidence("summary", { status: failures.length ? "FAIL" : "PASS", assertions, fail_count: failures.length, failures });
-  if (failures.length) process.exitCode = 1;
+  const baselineStatus = baselineFindings.some((item) => item.status === "FAIL") ? "FAIL" : baselineFindings.length ? "PASS" : "INCONCLUSIVE";
+  const candidateStatus = failures.length ? "FAIL" : assertions ? "PASS" : "NOT RUN";
+  const harnessStatus = cleanupStatus === "FAIL" ? "FAIL" : runtimeComplete && cleanupStatus === "PASS" ? "PASS" : "INCONCLUSIVE";
+  const databaseGate = baselineStatus === "FAIL" || candidateStatus === "FAIL" || harnessStatus !== "PASS" ? "FAIL" : "PASS";
+  evidence("summary", {
+    status: databaseGate,
+    baseline_invariant_status: baselineStatus,
+    candidate_prototype_status: candidateStatus,
+    harness_execution_status: harnessStatus,
+    database_quality_gate: databaseGate,
+    assertions,
+    fail_count: failures.length,
+    failures,
+    cleanup_status: cleanupStatus,
+    runtime_complete: runtimeComplete,
+  });
+  if (databaseGate !== "PASS") process.exitCode = 1;
 }
 
 main().catch((error) => {

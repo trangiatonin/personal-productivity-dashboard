@@ -124,13 +124,14 @@ async function main() {
     console.log(`DATABASE IDENTITY: database=${identity.database} server=${identity.server_addr}:${identity.server_port} server_version_num=${identity.server_version_num}`);
     await verifyAppliedMigrations(db);
   } finally {
-    await db.end().catch(() => {});
+    await db.end();
   }
 
   const sqlCode = await run(process.execPath, [supabaseCli, "--workdir", repoRoot, "test", "db", "supabase/tests/collection-integrity.test.sql"], env, "real pgTAP suite, explicit SQL path");
   const integrationCode = await run(process.execPath, ["--test", "supabase/tests/concurrency.test.mjs", "supabase/tests/auth-deletion.test.mjs"], env, "local Auth and concurrency integration tests");
   const httpCode = await run(process.execPath, ["supabase/tests/postgrest-rls-http.mjs"], env, "PostgREST/Auth/JWT/RLS HTTP integration tests");
   const architecturePocCode = await run(process.execPath, ["supabase/tests/architecture-poc-postgrest.mjs"], env, "architecture POC PostgREST compatibility and API contract tests");
+  console.log(`POSTGREST POC EXIT CODE: ${architecturePocCode}`);
   const failures = [
     ["real pgTAP suite", sqlCode],
     ["Auth and concurrency integration tests", integrationCode],
@@ -138,8 +139,10 @@ async function main() {
     ["architecture POC PostgREST tests", architecturePocCode],
   ].filter(([, code]) => code !== 0);
   if (failures.length) {
+    console.log(`LOCAL DATABASE SUITE EXIT CODES: ${JSON.stringify({ pgTap: sqlCode, authAndConcurrency: integrationCode, postgrestRlsHttp: httpCode, architecturePoc: architecturePocCode })}`);
     throw new Error(`Local database suites failed: ${failures.map(([label, code]) => `${label} (exit ${code})`).join("; ")}.`);
   }
+  console.log(`LOCAL DATABASE SUITE EXIT CODES: ${JSON.stringify({ pgTap: sqlCode, authAndConcurrency: integrationCode, postgrestRlsHttp: httpCode, architecturePoc: architecturePocCode })}`);
 }
 
 main().catch((error) => {

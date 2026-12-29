@@ -6,6 +6,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import pg from "pg";
 import { validateDatabaseTestTarget, verifyPostgresIdentity } from "./database-safety.mjs";
+import { classifyTransactionEnd } from "./transaction-outcome.mjs";
+import { analyzeTaskGraph } from "./task-graph-oracle.mjs";
 
 const { Client } = pg;
 const connectionString = process.env.SUPABASE_DB_URL;
@@ -103,6 +105,7 @@ async function queryEvidence(connection, scenario, transaction, label, sql, para
       end_at: new Date().toISOString(),
       elapsed_ms: Math.round(performance.now() - started),
       sqlstate: null,
+      command_tag: result.command ?? null,
       row_count: result.rowCount,
       rows: result.rows,
     });
@@ -189,7 +192,11 @@ async function openScenario(scenario) {
       pending: [],
     };
   } catch (error) {
-    await Promise.all(connections.map((connection) => connection.end().catch(() => {})));
+    const endings = await Promise.allSettled(connections.map((connection) => connection.end()));
+    const cleanupFailures = endings.flatMap((result, index) => result.status === "rejected"
+      ? [`${connections[index].application_name}: ${result.reason?.message ?? result.reason}`]
+      : []);
+    if (cleanupFailures.length) throw new AggregateError([error, ...cleanupFailures.map((message) => new Error(message))], "Scenario setup and connection cleanup failed.");
     throw error;
   }
 }
@@ -338,13 +345,9 @@ function isBlockedBy(snapshot, waiterName, blockerPid) {
   );
 }
 
-function hasAdvisoryLock(snapshot, applicationName, granted) {
-  const row = activity(snapshot, applicationName);
-  return Boolean(row?.locks?.some((lock) => lock.locktype === "advisory" && lock.granted === granted));
-}
-
 async function cleanupScenario(context) {
   if (!context) return;
+  const failures = [];
   const appNames = context.connections.map((connection) => connection.application_name);
   try {
     const active = await context.observer.query(
@@ -353,36 +356,56 @@ async function cleanupScenario(context) {
     );
     for (const row of active.rows) {
       evidence(context.scenario, "cleanup_cancel_active_query", row);
-      await context.observer.query("select pg_cancel_backend($1)", [row.pid]).catch(() => {});
+      const cancelled = await context.observer.query("select pg_cancel_backend($1) as cancelled", [row.pid]);
+      if (cancelled.rows[0]?.cancelled !== true) {
+        const stillActive = await context.observer.query("select exists(select 1 from pg_stat_activity where pid=$1 and state='active') as active", [row.pid]);
+        if (stillActive.rows[0]?.active) failures.push(`Could not cancel active backend ${row.pid}.`);
+      }
     }
-  } catch {
-    // Closing the transaction clients below still releases their locks.
+  } catch (error) {
+    failures.push(`Active-query inspection/cancellation failed: ${error.message}`);
   }
-  await Promise.all(context.pending);
+  const pendingComplete = await Promise.race([
+    Promise.all(context.pending).then(() => true),
+    delay(15000).then(() => false),
+  ]);
+  if (!pendingComplete) failures.push("A pending statement did not settle within the 15 second cleanup bound.");
   for (const [label, connection] of [["A", context.transactionA], ["B", context.transactionB]]) {
-    await connection.query("rollback").catch(() => {});
-    evidence(context.scenario, "cleanup_rollback", {
-      transaction: label,
-      application_name: connection.application_name,
-      backend_pid: connection.processID,
-      at: new Date().toISOString(),
-    });
+    try {
+      const rollback = await queryEvidence(connection, context.scenario, label, "cleanup rollback", "rollback");
+      const classification = classifyTransactionEnd(rollback, "ROLLBACK");
+      evidence(context.scenario, "cleanup_rollback", {
+        transaction: label,
+        application_name: connection.application_name,
+        backend_pid: connection.processID,
+        command_tag: rollback.result?.command ?? null,
+        status: classification.status,
+        sqlstate: rollback.error?.code ?? null,
+        at: new Date().toISOString(),
+      });
+      if (classification.status !== "ROLLED BACK") failures.push(`Transaction ${label} cleanup returned ${classification.status}.`);
+    } catch (error) {
+      failures.push(`Transaction ${label} cleanup rollback failed: ${error.message}`);
+    }
   }
   const cleanupUserIds = [...new Set([context.userId, ...(context.cleanupUserIds ?? [])])];
-  const deletion = await queryEvidence(
-    context.observer,
-    context.scenario,
-    "cleanup",
-    "delete auth user fixtures and cascaded test rows",
-    "delete from auth.users where id = any($1::uuid[])",
-    [cleanupUserIds],
-  );
-  const inventory = await queryEvidence(
-    context.observer,
-    context.scenario,
-    "cleanup",
-    "verify auth and collection fixtures are absent",
-    `select
+  let deletion;
+  let inventory;
+  try {
+    deletion = await queryEvidence(
+      context.observer,
+      context.scenario,
+      "cleanup",
+      "delete auth user fixtures and cascaded test rows",
+      "delete from auth.users where id = any($1::uuid[])",
+      [cleanupUserIds],
+    );
+    inventory = await queryEvidence(
+      context.observer,
+      context.scenario,
+      "cleanup",
+      "verify auth and collection fixtures are absent",
+      `select
       (select count(*)::integer from auth.users where id = any($1::uuid[])) as auth_users,
       (select count(*)::integer from public.notes where user_id = any($1::uuid[])) as notes,
       (select count(*)::integer from public.tasks where user_id = any($1::uuid[])) as tasks,
@@ -390,22 +413,32 @@ async function cleanupScenario(context) {
       (select count(*)::integer from public.projects where user_id = any($1::uuid[])) as projects,
       (select count(*)::integer from public.finance where user_id = any($1::uuid[])) as finance,
       (select count(*)::integer from public.habits where user_id = any($1::uuid[])) as habits`,
-    [cleanupUserIds],
-  );
-  const inventoryClear = inventory.ok && Object.values(inventory.result.rows[0]).every((count) => Number(count) === 0);
+      [cleanupUserIds],
+    );
+  } catch (error) {
+    failures.push(`Fixture deletion or inventory verification failed: ${error.message}`);
+  }
+  const inventoryClear = inventory?.ok && Object.values(inventory.result.rows[0]).every((count) => Number(count) === 0);
   evidence(context.scenario, "cleanup_complete", {
     user_ids: cleanupUserIds,
-    deleted_auth_user: deletion.ok,
-    deleted_user_rows: deletion.ok ? deletion.result.rowCount : null,
+    deleted_auth_user: Boolean(deletion?.ok),
+    deleted_user_rows: deletion?.ok ? deletion.result.rowCount : null,
     inventory_clear: inventoryClear,
-    remaining_fixture_rows: inventory.ok ? inventory.result.rows[0] : null,
+    remaining_fixture_rows: inventory?.ok ? inventory.result.rows[0] : null,
+    status: failures.length || !deletion?.ok || !inventoryClear ? "FAIL" : "PASS",
+    failures,
     at: new Date().toISOString(),
   });
-  await Promise.all(context.connections.map((connection) => connection.end().catch(() => {})));
-  requireInvariant(deletion.ok && inventoryClear, "Scenario fixture cleanup left rows or failed to verify removal", {
-    deletion: deletion.ok ? { row_count: deletion.result.rowCount } : errorDetails(deletion.error),
-    inventory: inventory.ok ? inventory.result.rows[0] : errorDetails(inventory.error),
-  });
+  if (!deletion?.ok) failures.push(`Fixture deletion failed: ${deletion?.error?.message ?? "no result"}`);
+  if (!inventoryClear) failures.push(`Fixture inventory did not verify empty: ${inventory?.ok ? JSON.stringify(inventory.result.rows[0]) : inventory?.error?.message ?? "no result"}`);
+  for (const connection of context.connections) {
+    try {
+      await connection.end();
+    } catch (error) {
+      failures.push(`Connection ${connection.application_name} close failed: ${error.message}`);
+    }
+  }
+  if (failures.length) throw new ScenarioIssue("FAIL", "Scenario fixture cleanup failed or could not be verified.", { failures });
 }
 
 async function noteAndTargetState(context, scenario, targetId, noteId) {
@@ -432,11 +465,65 @@ async function noteAndTargetState(context, scenario, targetId, noteId) {
   return result.rows[0];
 }
 
-async function finishTransaction(context, connection, scenario, transaction, outcome) {
-  if (outcome?.ok) {
-    return queryEvidence(connection, scenario, transaction, "commit", "commit");
-  }
-  return queryEvidence(connection, scenario, transaction, "rollback", "rollback");
+async function finishTransaction(context, connection, scenario, transaction, statementOutcome) {
+  const command = statementOutcome?.ok ? "commit" : "rollback";
+  const end = await queryEvidence(connection, scenario, transaction, command, command);
+  const classification = classifyTransactionEnd(end, command);
+  evidence(scenario, "transaction_outcome", {
+    transaction,
+    statement_succeeded: Boolean(statementOutcome?.ok),
+    statement_sqlstate: statementOutcome?.error?.code ?? null,
+    transaction_status: classification.status,
+    command_tag: classification.commandTag ?? end.result?.command ?? null,
+    sqlstate: end.error?.code ?? null,
+    committed: classification.committed,
+  });
+  return { ...end, ...classification, statementOutcome };
+}
+
+async function commitTransaction(context, connection, scenario, transaction) {
+  return finishTransaction(context, connection, scenario, transaction, { ok: true });
+}
+
+async function waitForBlockOrCompletion(context, scenario, waiterName, blockerName, blockerPid, getCompletedOutcome, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let latest = [];
+  do {
+    latest = await lockSnapshot(context, scenario, [waiterName, blockerName]);
+    const blocked = isBlockedBy(latest, waiterName, blockerPid);
+    if (blocked) {
+      evidence(scenario, "schedule_observation", {
+        outcome: "blocked_by_target_row_lock",
+        waiter: activity(latest, waiterName),
+        blocker: activity(latest, blockerName),
+        observer: context.observer.application_name,
+        observer_backend_pid: context.observer.processID,
+      });
+      return { kind: "blocked", snapshot: latest };
+    }
+    const completed = getCompletedOutcome();
+    if (completed) {
+      evidence(scenario, "schedule_observation", {
+        outcome: "statement_completed_before_block_observation",
+        waiter: activity(latest, waiterName),
+        blocker: activity(latest, blockerName),
+        statement_ok: completed.ok,
+        sqlstate: completed.error?.code ?? null,
+        observer: context.observer.application_name,
+        observer_backend_pid: context.observer.processID,
+      });
+      return { kind: "completed", snapshot: latest, outcome: completed };
+    }
+    await delay(20);
+  } while (Date.now() < deadline);
+  evidence(scenario, "schedule_observation", {
+    outcome: "not_observed",
+    waiter: activity(latest, waiterName),
+    blocker: activity(latest, blockerName),
+    observer: context.observer.application_name,
+    observer_backend_pid: context.observer.processID,
+  });
+  return { kind: "timeout", snapshot: latest };
 }
 
 function registerScenario(id, description, body, timeout = 45000) {
@@ -463,6 +550,8 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
   let context;
   let transactionAOutcome;
   let transactionBOutcome;
+  let transactionAFinal;
+  let transactionBFinal;
   try {
     context = await openScenario(scenario);
     await addUser(context, scenario);
@@ -501,35 +590,71 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
         values ($1, $2, false, clock_timestamp(), clock_timestamp(), 'insert fixture', '', '[]'::jsonb, false, 'tasks', $3, false)`;
       noteParams = [context.userId, noteId, deleteTarget];
     }
-    const noteAttempt = launchQuery(context, context.transactionB, scenario, "B", updateExistingNote ? "B updates note target" : "B inserts linked note", noteSql, noteParams);
-    const beforeDelete = await waitForLockState(
+    let noteSettled = null;
+    const noteAttempt = launchQuery(context, context.transactionB, scenario, "B", updateExistingNote ? "B updates note target" : "B inserts linked note", noteSql, noteParams)
+      .then((result) => { noteSettled = result; return result; });
+    const schedule = await waitForBlockOrCompletion(
       context,
       scenario,
-      "B has advisory lock and waits on A's target row lock",
-      [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, true),
+      context.transactionB.application_name,
+      context.transactionA.application_name,
+      context.transactionA.processID,
+      () => noteSettled,
       6000,
     );
-    requireEvidence(beforeDelete, "Could not prove B held the reference advisory lock while blocked by A's target row lock");
-
+    requireEvidence(schedule.kind !== "timeout", "B was neither observed blocked by A nor observed completing within the bounded schedule window", {
+      transaction_a_pid: context.transactionA.processID,
+      transaction_b_pid: context.transactionB.processID,
+      schedule: schedule.kind,
+    });
+    if (schedule.kind === "completed" && !schedule.outcome.ok
+      && !["23503", "23514", "40001", "55P03"].includes(schedule.outcome.error?.code)) {
+      throw new ScenarioIssue("INCONCLUSIVE", "B completed before the target-lock wait with an unexpected SQLSTATE.", {
+        sqlstate: schedule.outcome.error?.code ?? null,
+      });
+    }
+    evidence(scenario, "transaction_schedule", {
+      step_1: "A holds the typed target row lock",
+      step_2: "B starts the Note INSERT/UPDATE and is observed blocked by A or completes with a typed integrity/retry SQLSTATE",
+      step_3: "A issues target DELETE only after the actual B schedule is recorded",
+      transaction_a: { application_name: context.transactionA.application_name, backend_pid: context.transactionA.processID },
+      transaction_b: { application_name: context.transactionB.application_name, backend_pid: context.transactionB.processID },
+      observer: { application_name: context.observer.application_name, backend_pid: context.observer.processID },
+      schedule_observation: schedule.kind,
+    });
     const deleteSql = "delete from public.tasks where user_id = $1 and id = $2 and id_is_number = false";
-    const deleteAttempt = launchQuery(context, context.transactionA, scenario, "A", "A deletes target after B holds advisory lock", deleteSql, [context.userId, deleteTarget]);
-    const deadlockCycle = await waitForLockState(
-      context,
-      scenario,
-      "A waits on B advisory lock while B waits on A row transaction",
-      [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionA.application_name, context.transactionB.processID)
-        && isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
-      7000,
-    );
-
-    [transactionAOutcome, transactionBOutcome] = await Promise.all([deleteAttempt, noteAttempt]);
-    await Promise.all([
-      finishTransaction(context, context.transactionA, scenario, "A", transactionAOutcome),
-      finishTransaction(context, context.transactionB, scenario, "B", transactionBOutcome),
-    ]);
+    if (schedule.kind === "completed") {
+      transactionBOutcome = schedule.outcome;
+      transactionBFinal = await finishTransaction(context, context.transactionB, scenario, "B", transactionBOutcome);
+    }
+    const deleteAttempt = launchQuery(context, context.transactionA, scenario, "A", "A deletes target after B schedule observation", deleteSql, [context.userId, deleteTarget]);
+    if (schedule.kind === "blocked") {
+      const first = await Promise.race([
+        deleteAttempt.then((outcome) => ({ transaction: "A", outcome })),
+        noteAttempt.then((outcome) => ({ transaction: "B", outcome })),
+      ]);
+      if (first.transaction === "A") {
+        transactionAOutcome = first.outcome;
+        transactionAFinal = await finishTransaction(context, context.transactionA, scenario, "A", transactionAOutcome);
+      } else {
+        transactionBOutcome = first.outcome;
+        transactionBFinal = await finishTransaction(context, context.transactionB, scenario, "B", transactionBOutcome);
+      }
+      const pendingOutcome = first.transaction === "A"
+        ? await Promise.race([noteAttempt, delay(15000).then(() => null)])
+        : await Promise.race([deleteAttempt, delay(15000).then(() => null)]);
+      requireEvidence(pendingOutcome !== null, "The remaining transaction did not settle within the 15 second statement bound.", {
+        first_completed: first.transaction,
+      });
+      if (first.transaction === "A") transactionBOutcome = pendingOutcome;
+      else transactionAOutcome = pendingOutcome;
+      if (first.transaction === "A") transactionBFinal = await finishTransaction(context, context.transactionB, scenario, "B", transactionBOutcome);
+      else transactionAFinal = await finishTransaction(context, context.transactionA, scenario, "A", transactionAOutcome);
+    } else {
+      transactionAOutcome = await Promise.race([deleteAttempt, delay(15000).then(() => null)]);
+      requireEvidence(transactionAOutcome !== null, "The target DELETE did not settle within the 15 second statement bound.");
+      transactionAFinal = await finishTransaction(context, context.transactionA, scenario, "A", transactionAOutcome);
+    }
     const state = await noteAndTargetState(context, scenario, deleteTarget, noteId);
     evidence(scenario, "data_integrity_result", {
       target_id: deleteTarget,
@@ -539,34 +664,57 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
     });
     requireInvariant(Number(state.dangling_note_count) === 0, "A1/A2 left a dangling note reference", { state });
 
-    const sqlstates = [transactionAOutcome, transactionBOutcome]
-      .filter((outcome) => !outcome.ok)
-      .map((outcome) => outcome.error?.code ?? null);
+    const sqlstates = [transactionAOutcome, transactionBOutcome, transactionAFinal, transactionBFinal]
+      .map((outcome) => outcome?.error?.code ?? outcome?.sqlstate ?? null)
+      .filter(Boolean);
     const deadlockOccurred = sqlstates.includes("40P01");
     evidence(scenario, "race_outcomes", {
-      transaction_a_sqlstate: transactionAOutcome.ok ? null : transactionAOutcome.error?.code ?? null,
-      transaction_b_sqlstate: transactionBOutcome.ok ? null : transactionBOutcome.error?.code ?? null,
-      deadlock_cycle_observed: Boolean(deadlockCycle),
+      transaction_a_sqlstate: transactionAOutcome?.error?.code ?? transactionAFinal?.sqlstate ?? null,
+      transaction_b_sqlstate: transactionBOutcome?.error?.code ?? transactionBFinal?.sqlstate ?? null,
+      transaction_a_commit_command_tag: transactionAFinal?.commandTag ?? transactionAFinal?.result?.command ?? null,
+      transaction_b_commit_command_tag: transactionBFinal?.commandTag ?? transactionBFinal?.result?.command ?? null,
+      transaction_a_committed: Boolean(transactionAFinal?.committed),
+      transaction_b_committed: Boolean(transactionBFinal?.committed),
+      schedule_observation: schedule.kind,
       final_state: state,
     });
-    if (deadlockOccurred && deadlockCycle) {
+    if (deadlockOccurred) {
       return {
         status: "FAIL",
-        reason: "Reproduced SQLSTATE 40P01 after proving the advisory-lock/target-row-lock inversion; referential data stayed intact.",
-        details: { sqlstates, final_state: state },
+        reason: "Reproduced SQLSTATE 40P01 after the scheduled target-lock/Note-write race; referential state was checked independently.",
+        details: { sqlstates, schedule_observation: schedule.kind, final_state: state },
       };
     }
-    if (deadlockOccurred || !deadlockCycle) {
+    const noteCommitted = Boolean(transactionBFinal?.committed);
+    const deleteCommitted = Boolean(transactionAFinal?.committed);
+    const deleteWon = deleteCommitted && !noteCommitted && Number(state.target_count) === 0
+      && Number(state.dangling_note_count) === 0
+      && Number(state.note_count) === (updateExistingNote ? 1 : 0);
+    const noteWon = noteCommitted && !deleteCommitted && Number(state.target_count) === 1
+      && Number(state.note_count) === 1
+      && state.note_state?.linked_entity_type === "tasks"
+      && state.note_state?.linked_entity_id === deleteTarget
+      && Number(state.dangling_note_count) === 0;
+    if (!deleteWon && !noteWon) {
       return {
         status: "INCONCLUSIVE",
-        reason: "The complete lock cycle and its SQLSTATE were not both captured.",
-        details: { sqlstates, deadlock_cycle_observed: Boolean(deadlockCycle), final_state: state },
+        reason: "No accepted transaction winner was established with a verified final typed referential state.",
+        details: {
+          sqlstates,
+          transaction_a_committed: deleteCommitted,
+          transaction_b_committed: noteCommitted,
+          transaction_a_commit_command_tag: transactionAFinal?.commandTag ?? null,
+          transaction_b_commit_command_tag: transactionBFinal?.commandTag ?? null,
+          final_state: state,
+        },
       };
     }
     return {
       status: "PASS",
-      reason: "Both operations completed without a lock-order deadlock and the note-target invariant held.",
-      details: { sqlstates, final_state: state },
+      reason: deleteWon
+        ? "Target DELETE committed, Note write did not commit, and the independent final-state check found no dangling reference."
+        : "Note write committed, target DELETE did not commit, and the independent final-state check preserved the typed target.",
+      details: { sqlstates, transaction_a_committed: deleteCommitted, transaction_b_committed: noteCommitted, final_state: state },
     };
   } finally {
     await cleanupScenario(context);
@@ -633,6 +781,26 @@ async function readReferentialIntegrity(context, scenario, userId = context.user
   evidence(scenario, "referential_integrity_snapshot", { user_id: userId, counts });
   requireInvariant(Object.values(counts).every((count) => Number(count) === 0), "A concurrency scenario left an orphan reference", { user_id: userId, counts });
   return counts;
+}
+
+async function readIndependentTypedGraph(context, scenario, userId = context.userId) {
+  const result = await successfulQuery(
+    context.observer,
+    scenario,
+    "postcondition",
+    "read final typed task graph for independent oracle",
+    "select user_id, id, id_is_number, parent_task_id, parent_task_id_is_number from public.tasks where user_id = $1 order by id, id_is_number",
+    [userId],
+  );
+  const analysis = analyzeTaskGraph(result.rows);
+  evidence(scenario, "typed_graph_oracle", {
+    user_id: userId,
+    identity: ["user_id", "id", "id_is_number"],
+    parent_identity: ["same user_id", "parent_task_id", "parent_task_id_is_number"],
+    typed_graph: result.rows,
+    cycle_detection: analysis,
+  });
+  return { rows: result.rows, analysis };
 }
 
 function noteWriteStatement(context, entityType, targetId, operation, noteId) {
@@ -732,7 +900,7 @@ async function runUnstagedNoteDeleteRace(scenario, { entityType, operation, isol
       (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       2500,
     );
-    const commitA = await queryEvidence(context.transactionA, scenario, "A", "commit target DELETE", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, scenario, "A");
     const noteOutcome = await noteAttempt;
     await finishTransaction(context, context.transactionB, scenario, "B", noteOutcome);
     const state = await readNoteTargetState(context, scenario, entityType, targetId, false, noteId);
@@ -749,9 +917,9 @@ async function runUnstagedNoteDeleteRace(scenario, { entityType, operation, isol
     });
 
     const expectedNoteCount = operation === "insert" ? 0 : 1;
-    requireInvariant(commitA.ok && state.target_count === 0 && Number(state.note_count) === expectedNoteCount
+    requireInvariant(commitA.committed && state.target_count === 0 && Number(state.note_count) === expectedNoteCount
       && Number(state.dangling_note_count) === 0,
-    "Note/delete postconditions did not match the scheduled winner", { state, commit_a_ok: commitA.ok, operation });
+    "Note/delete postconditions did not match the scheduled winner", { state, commit_a_committed: commitA.committed, operation });
     if (!blocked) return { status: "INCONCLUSIVE", reason: "The expected live lock wait was not observed in pg_stat_activity/pg_locks/pg_blocking_pids.", details: { sqlstate: noteOutcome.ok ? null : noteOutcome.error?.code, state } };
     if (!noteOutcome.ok && noteOutcome.error?.code === "40P01") {
       return { status: "FAIL", reason: "A real deadlock was reported as SQLSTATE 40P01 during the target DELETE race.", details: { state, lock_snapshot_observed: true } };
@@ -844,7 +1012,7 @@ async function runAuthDeleteRace(scenario, writeType) {
       (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       2500,
     );
-    const commitA = await queryEvidence(context.transactionA, scenario, "A", "commit auth.users DELETE and cleanup", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, scenario, "A");
     const outcome = await attempt;
     await finishTransaction(context, context.transactionB, scenario, "B", outcome);
     const state = await successfulQuery(
@@ -871,7 +1039,7 @@ async function runAuthDeleteRace(scenario, writeType) {
       final_state: state.rows[0],
       referential_integrity: integrity,
     });
-    requireInvariant(commitA.ok && Object.values(state.rows[0]).every((count) => Number(count) === 0), "auth.users delete and cleanup did not remove the entire user fixture", { state: state.rows[0] });
+    requireInvariant(commitA.committed && Object.values(state.rows[0]).every((count) => Number(count) === 0), "auth.users delete and cleanup did not remove the entire user fixture", { state: state.rows[0] });
     if (!blocked) return { status: "INCONCLUSIVE", reason: "The lock observer did not capture B blocked by A before either transaction completed.", details: { sqlstate: outcome.ok ? null : outcome.error?.code, state: state.rows[0] } };
     if (!outcome.ok && outcome.error?.code === "40P01") return { status: "FAIL", reason: "Concurrent auth cleanup reproduced SQLSTATE 40P01.", details: { state: state.rows[0] } };
     const expected = writeType === "task-update" ? outcome.ok && outcome.result.rowCount === 0 : !outcome.ok && outcome.error?.code === "23503";
@@ -923,10 +1091,10 @@ registerScenario("C1", "Cross-user lock isolation and strict numeric/string iden
     requireEvidence(rowA?.state === "idle in transaction", "A was no longer holding the User A target delete when cross-user isolation was sampled", { activities_and_locks: crossUserSnapshot });
     requireInvariant(otherWrite.ok, "User B's write was affected by User A's competing delete", { sqlstate: otherWrite.ok ? null : otherWrite.error?.code, error: otherWrite.ok ? null : errorDetails(otherWrite.error) });
     requireInvariant(!(rowB?.blocking_pids?.includes(context.transactionA.processID)), "User B writer was blocked by User A transaction despite distinct owner identity", { activities_and_locks: crossUserSnapshot });
-    const commitB = await queryEvidence(context.transactionB, "C1", "B", "commit User B note", "commit");
+    const commitB = await commitTransaction(context, context.transactionB, "C1", "B");
     const aCommitStartedAt = new Date().toISOString();
-    const commitA = await queryEvidence(context.transactionA, "C1", "A", "commit User A target DELETE", "commit");
-    requireInvariant(commitA.ok && commitB.ok, "Cross-user race did not commit both independent outcomes");
+    const commitA = await commitTransaction(context, context.transactionA, "C1", "A");
+    requireInvariant(commitA.committed && commitB.committed, "Cross-user race did not commit both independent outcomes");
     evidence("C1", "race_outcomes", {
       subcase: "same textual target across different users",
       transaction_a_sqlstate: commitA.ok ? null : commitA.error?.code ?? null,
@@ -1080,7 +1248,7 @@ async function runForeignKeyDeleteRace(scenario, variant) {
       (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       2500,
     );
-    const commitA = await queryEvidence(context.transactionA, scenario, "A", `commit ${targetType} DELETE`, "commit");
+    const commitA = await commitTransaction(context, context.transactionA, scenario, "A");
     const outcome = await attempt;
     await finishTransaction(context, context.transactionB, scenario, "B", outcome);
     const targetState = await successfulQuery(context.observer, scenario, "postcondition", "check deleted reference target", `select count(*)::integer as target_count from public.${entityTables[targetType]} where user_id = $1 and id = $2 and id_is_number = false`, [context.userId, targetId]);
@@ -1094,7 +1262,7 @@ async function runForeignKeyDeleteRace(scenario, variant) {
       target_state: targetState.rows[0],
       referential_integrity: integrity,
     });
-    requireInvariant(commitA.ok && targetState.rows[0].target_count === 0, "Target DELETE did not remain committed", { target_state: targetState.rows[0] });
+    requireInvariant(commitA.committed && targetState.rows[0].target_count === 0, "Target DELETE did not remain committed", { target_state: targetState.rows[0] });
     if (!blocked) return { status: "INCONCLUSIVE", reason: "The actual foreign-key wait was not observed through pg_stat_activity/pg_locks/pg_blocking_pids.", details: { sqlstate: outcome.ok ? null : outcome.error?.code } };
     if (!outcome.ok && outcome.error?.code === "40P01") return { status: "FAIL", reason: "Reference write race reproduced SQLSTATE 40P01.", details: { variant, integrity } };
     requireInvariant(!outcome.ok && outcome.error?.code === "23503", "Reference write did not fail with the expected foreign-key SQLSTATE 23503", { variant, sqlstate: outcome.ok ? null : outcome.error?.code });
@@ -1130,15 +1298,12 @@ registerScenario("B1", "Concurrent UPDATE on different tasks of one user", async
     const blocked = await waitForLockState(
       context,
       "B1",
-      "B waits on the same-user advisory lock before dependency update",
+      "B is observed blocked by A before dependency update completes",
       [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && activity(snapshot, context.transactionB.application_name)?.wait_event === "advisory"
-        && hasAdvisoryLock(snapshot, context.transactionA.application_name, true)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, false),
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       6000,
     );
-    const commitA = await queryEvidence(context.transactionA, "B1", "A", "commit A dependency update", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, "B1", "A");
     const outcomeB = await updateBPromise;
     await finishTransaction(context, context.transactionB, "B1", "B", outcomeB);
     const finalRows = await successfulQuery(
@@ -1152,9 +1317,9 @@ registerScenario("B1", "Concurrent UPDATE on different tasks of one user", async
     evidence("B1", "data_integrity_result", { rows: finalRows.rows });
     const expected = JSON.stringify([{ id: "task-a", parent_task_id: "root-a" }, { id: "task-b", parent_task_id: "root-b" }]);
     const actual = JSON.stringify(finalRows.rows);
-    requireInvariant(commitA.ok && outcomeB.ok && actual === expected, "B1 concurrent updates did not both commit their independent dependencies", { expected, actual });
-    requireEvidence(blocked, "B1 did not capture the advisory wait state");
-    return { status: "PASS", reason: "B waited on the per-user advisory lock, both updates committed, and no deadlock occurred.", details: { final_rows: finalRows.rows } };
+    requireInvariant(commitA.committed && outcomeB.ok && actual === expected, "B1 concurrent updates did not both commit their independent dependencies", { expected, actual });
+    requireEvidence(blocked, "B1 did not capture the expected blocker relationship.");
+    return { status: "PASS", reason: "Observer confirmed B was blocked by A; both updates committed and the independent final rows matched.", details: { final_rows: finalRows.rows } };
   } finally {
     await cleanupScenario(context);
   }
@@ -1206,15 +1371,12 @@ registerScenario("B2", "Concurrent multi-row UPDATE and dependency graph validat
     const blocked = await waitForLockState(
       context,
       "B2",
-      "B multi-row UPDATE waits on A same-user advisory lock",
+      "B multi-row UPDATE is observed blocked by A",
       [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && activity(snapshot, context.transactionB.application_name)?.wait_event === "advisory"
-        && hasAdvisoryLock(snapshot, context.transactionA.application_name, true)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, false),
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       6000,
     );
-    const commitA = await queryEvidence(context.transactionA, "B2", "A", "commit A multi-row dependency update", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, "B2", "A");
     const outcomeB = await updateBPromise;
     await finishTransaction(context, context.transactionB, "B2", "B", outcomeB);
     const finalRows = await successfulQuery(
@@ -1226,14 +1388,15 @@ registerScenario("B2", "Concurrent multi-row UPDATE and dependency graph validat
       [context.userId, ["left-a", "left-b", "right-c", "right-d"]],
     );
     const graphCheck = await queryEvidence(context.observer, "B2", "postcondition", "assert final graph is acyclic", "select private.assert_task_graph_acyclic($1::uuid)", [context.userId]);
-    evidence("B2", "data_integrity_result", { rows: finalRows.rows, graph_is_acyclic: graphCheck.ok });
+    const typedGraph = await readIndependentTypedGraph(context, "B2");
+    evidence("B2", "data_integrity_result", { rows: finalRows.rows, graph_is_acyclic: graphCheck.ok, independent_typed_graph_is_acyclic: typedGraph.analysis.acyclic, typed_graph: typedGraph.rows });
     const expectedRows = [
       { id: "left-a", parent_task_id: null },
       { id: "left-b", parent_task_id: "left-a" },
       { id: "right-c", parent_task_id: "right-d" },
       { id: "right-d", parent_task_id: null },
     ];
-    requireInvariant(commitA.ok && outcomeB.error?.code === "23514" && graphCheck.ok
+    requireInvariant(commitA.committed && outcomeB.error?.code === "23514" && graphCheck.ok && typedGraph.analysis.acyclic
       && JSON.stringify(finalRows.rows) === JSON.stringify(expectedRows),
     "B2 did not atomically reject the second multi-row UPDATE that would create cycles", {
       transaction_b_sqlstate: outcomeB.ok ? null : outcomeB.error?.code,
@@ -1241,7 +1404,7 @@ registerScenario("B2", "Concurrent multi-row UPDATE and dependency graph validat
       actual_rows: finalRows.rows,
       graph_check_ok: graphCheck.ok,
     });
-    requireEvidence(blocked, "B2 did not capture the advisory wait state");
+    requireEvidence(blocked, "B2 did not capture the expected waiter/blocker relationship.");
     return { status: "PASS", reason: "The second multi-row UPDATE serialized, returned SQLSTATE 23514, and left the first acyclic graph intact.", details: { transaction_b_sqlstate: outcomeB.error.code, final_rows: finalRows.rows } };
   } finally {
     await cleanupScenario(context);
@@ -1284,7 +1447,7 @@ registerScenario("B3", "Multi-row INSERT: self, two-node, three-node, and concur
     await beginTransaction(context.transactionA, "B3", "concurrent-A");
     const gateRows = [{ id: "gate-parent" }, { id: "gate-child", parentId: "gate-parent" }];
     const gateFixture = buildTaskInsert(context.userId, gateRows);
-    evidence("B3", "transaction_schedule", { transaction: "A", step: "multi-row INSERT valid gate rows while retaining user advisory lock", sql: gateFixture.sql, params: gateFixture.params });
+    evidence("B3", "transaction_schedule", { transaction: "A", step: "multi-row INSERT valid gate rows while retaining graph-write coordination until transaction end", sql: gateFixture.sql, params: gateFixture.params });
     const gateInsert = await successfulQuery(context.transactionA, "B3", "concurrent-A", "A multi-row INSERT gate rows", gateFixture.sql, gateFixture.params);
     requireEvidence(gateInsert.rowCount === 2, "Transaction A did not insert both gate rows");
 
@@ -1298,15 +1461,12 @@ registerScenario("B3", "Multi-row INSERT: self, two-node, three-node, and concur
     const blocked = await waitForLockState(
       context,
       "B3",
-      "B cycle INSERT waits on A same-user advisory lock",
+      "B cycle INSERT is observed blocked by A",
       [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && activity(snapshot, context.transactionB.application_name)?.wait_event === "advisory"
-        && hasAdvisoryLock(snapshot, context.transactionA.application_name, true)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, false),
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       6000,
     );
-    const commitA = await queryEvidence(context.transactionA, "B3", "concurrent-A", "commit gate multi-row INSERT", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, "B3", "concurrent-A");
     const outcomeB = await cycleInsert;
     await finishTransaction(context, context.transactionB, "B3", "concurrent-B", outcomeB);
     const resultRows = await successfulQuery(
@@ -1318,16 +1478,19 @@ registerScenario("B3", "Multi-row INSERT: self, two-node, three-node, and concur
       [context.userId, ["gate-parent", "gate-child", "race-a", "race-b"]],
     );
     const graphCheck = await queryEvidence(context.observer, "B3", "postcondition", "assert concurrent INSERT result is acyclic", "select private.assert_task_graph_acyclic($1::uuid)", [context.userId]);
+    const typedGraph = await readIndependentTypedGraph(context, "B3");
     evidence("B3", "data_integrity_result", {
       rows: resultRows.rows,
       cycle_insert_sqlstate: outcomeB.ok ? null : outcomeB.error?.code,
       graph_is_acyclic: graphCheck.ok,
+      independent_typed_graph_is_acyclic: typedGraph.analysis.acyclic,
+      typed_graph: typedGraph.rows,
     });
     const expectedRows = [
       { id: "gate-child", parent_task_id: "gate-parent" },
       { id: "gate-parent", parent_task_id: null },
     ];
-    requireInvariant(commitA.ok && outcomeB.error?.code === "23514" && graphCheck.ok
+    requireInvariant(commitA.committed && outcomeB.error?.code === "23514" && graphCheck.ok && typedGraph.analysis.acyclic
       && JSON.stringify(resultRows.rows) === JSON.stringify(expectedRows),
     "Concurrent multi-row INSERT did not reject the cycle atomically", {
       blocked_state_observed: Boolean(blocked),
@@ -1336,7 +1499,7 @@ registerScenario("B3", "Multi-row INSERT: self, two-node, three-node, and concur
       actual_rows: resultRows.rows,
       graph_check_ok: graphCheck.ok,
     });
-    requireEvidence(blocked, "B3 concurrent INSERT did not capture the advisory wait state");
+    requireEvidence(blocked, "B3 concurrent INSERT did not capture the expected waiter/blocker relationship.");
     return {
       status: "PASS",
       reason: "Self, two-node, three-node, and concurrent multi-row cycles were rejected with SQLSTATE 23514; no partial rows remained.",
@@ -1361,7 +1524,7 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
     await beginTransaction(context.transactionA, "B4", "A");
     const firstA = "update public.tasks set parent_task_id = 'cycle-b', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-a' and id_is_number = false returning id";
     evidence("B4", "transaction_schedule", {
-      step_1: "A statement 1 sets cycle-a -> cycle-b and holds the per-user dependency advisory lock",
+      step_1: "A statement 1 sets cycle-a -> cycle-b and retains graph-write coordination until transaction end",
       transaction_a_sql: firstA,
       transaction_a_application_name: context.transactionA.application_name,
       transaction_a_pid: context.transactionA.processID,
@@ -1372,7 +1535,7 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
     await beginTransaction(context.transactionB, "B4", "B");
     const firstB = "update public.tasks set parent_task_id = 'independent-b', parent_task_id_is_number = false where user_id = $1 and id = 'independent-a' and id_is_number = false returning id";
     evidence("B4", "transaction_schedule", {
-      step_2: "B statement 1 starts while A is open and waits on A's same-user advisory lock",
+      step_2: "B statement 1 starts while A is open and waits on A's graph-write coordination",
       transaction_b_sql: firstB,
       transaction_b_application_name: context.transactionB.application_name,
       transaction_b_pid: context.transactionB.processID,
@@ -1381,12 +1544,9 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
     const blocked = await waitForLockState(
       context,
       "B4",
-      "B statement 1 waits on A dependency graph lock",
+      "B statement 1 is observed blocked by A",
       [context.transactionA.application_name, context.transactionB.application_name],
-      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID)
-        && activity(snapshot, context.transactionB.application_name)?.wait_event === "advisory"
-        && hasAdvisoryLock(snapshot, context.transactionA.application_name, true)
-        && hasAdvisoryLock(snapshot, context.transactionB.application_name, false),
+      (snapshot) => isBlockedBy(snapshot, context.transactionB.application_name, context.transactionA.processID),
       2500,
     );
 
@@ -1394,7 +1554,7 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
     evidence("B4", "transaction_schedule", { step_3: "A statement 2 runs while B statement 1 is proven blocked", transaction_a_sql: secondA });
     const outcomeA2 = await successfulQuery(context.transactionA, "B4", "A", "A statement 2 updates tail edge", secondA, [context.userId]);
     requireEvidence(outcomeA2.rowCount === 1, "B4 A statement 2 did not update tail-a");
-    const commitA = await queryEvidence(context.transactionA, "B4", "A", "commit both A graph updates", "commit");
+    const commitA = await commitTransaction(context, context.transactionA, "B4", "A");
     const outcomeB1 = await pendingB1;
     await successfulQuery(context.transactionB, "B4", "B", "savepoint before cycle-closing statement", "savepoint b4_before_cycle_attempt");
     evidence("B4", "transaction_schedule", { step_4: "After A COMMIT, B statement 1 completes; B statement 2 attempts the reverse edge and must be rejected", transaction_b_sql: "update public.tasks set parent_task_id = 'cycle-a', parent_task_id_is_number = false where user_id = $1 and id = 'cycle-b' and id_is_number = false returning id" });
@@ -1407,9 +1567,10 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
       [context.userId],
     );
     const rollbackCycle = await queryEvidence(context.transactionB, "B4", "B", "rollback rejected second statement to savepoint", "rollback to savepoint b4_before_cycle_attempt");
-    const commitB = await queryEvidence(context.transactionB, "B4", "B", "commit B first graph statement after cycle rollback", "commit");
+    const commitB = await commitTransaction(context, context.transactionB, "B4", "B");
     const graphRows = await successfulQuery(context.observer, "B4", "postcondition", "read final dependency graph edges", "select id, parent_task_id from public.tasks where user_id = $1 order by id", [context.userId]);
     const graphCheck = await queryEvidence(context.observer, "B4", "postcondition", "assert dependency graph remains acyclic", "select private.assert_task_graph_acyclic($1::uuid)", [context.userId]);
+    const typedGraph = await readIndependentTypedGraph(context, "B4");
     const integrity = await readReferentialIntegrity(context, "B4");
     const expected = [
       { id: "cycle-a", parent_task_id: "cycle-b" },
@@ -1429,11 +1590,13 @@ registerScenario("B4", "Overlapping multi-statement dependency graph updates", a
       lock_wait_observed: Boolean(blocked),
       graph_rows: graphRows.rows,
       graph_is_acyclic: graphCheck.ok,
+      independent_typed_graph_is_acyclic: typedGraph.analysis.acyclic,
+      typed_graph: typedGraph.rows,
       referential_integrity: integrity,
     });
-    requireInvariant(commitA.ok && outcomeB1.ok && outcomeB1.result.rowCount === 1 && rollbackCycle.ok && commitB.ok
+    requireInvariant(commitA.committed && outcomeB1.ok && outcomeB1.result.rowCount === 1 && rollbackCycle.ok && commitB.committed
       && !secondB.ok && secondB.error?.code === "23514"
-      && graphCheck.ok && JSON.stringify(graphRows.rows) === JSON.stringify(expected),
+      && graphCheck.ok && typedGraph.analysis.acyclic && JSON.stringify(graphRows.rows) === JSON.stringify(expected),
     "B4 did not serialize both multi-statement transactions and reject only the cycle-closing statement", {
       lock_wait_observed: Boolean(blocked),
       b_statement_1_sqlstate: outcomeB1.ok ? null : outcomeB1.error?.code,

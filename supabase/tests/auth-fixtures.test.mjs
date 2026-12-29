@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser } from "./auth-fixtures.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry, markAuthFixtureDeleted } from "./auth-fixtures.mjs";
 
 test("Auth creation is registered before a failing login and can be cleaned up", async () => {
   const registry = [];
@@ -31,4 +31,64 @@ test("Auth cleanup is limited to this invocation's registry and reports failures
   assert.equal(result.failures.length, 1);
   assert.equal(result.failures[0].id, "current-run-user-b");
   assert.match(result.failures[0].error.message, /injected delete failure/);
+});
+
+test("a run marker scopes fixture inventory and cleanup verification is mandatory when supplied", async () => {
+  const registry = createAuthFixtureRegistry("ppd-r24-run-unique-001");
+  await createAndRegisterAuthUser({
+    registry,
+    email: `${registry.runMarker}-a@example.invalid`,
+    create: async () => ({ id: "run-user-a", email: `${registry.runMarker}-a@example.invalid` }),
+    login: async () => ({ access_token: "fixture-token" }),
+  });
+  assert.equal(registry.users[0].email.startsWith(registry.runMarker), true);
+  const result = await cleanupRegisteredAuthUsers(
+    registry,
+    async (id) => assert.equal(id, "run-user-a"),
+    async () => true,
+  );
+  assert.deepEqual(result.deleted, ["run-user-a"]);
+  assert.deepEqual(result.remaining, []);
+  assert.equal(registry.users[0].status, "verified_deleted");
+});
+
+test("ambiguous create response reconciles only exact current-run identity before cleanup", async () => {
+  const registry = createAuthFixtureRegistry("ppd-r24-run-reconcile-002");
+  const email = `${registry.runMarker}-lost-response@example.invalid`;
+  await assert.rejects(createAndRegisterAuthUser({
+    registry,
+    email,
+    create: async () => { throw new Error("injected response lost after server commit"); },
+    reconcile: async ({ email: requested, runMarker }) => {
+      assert.equal(requested, email);
+      assert.equal(runMarker, registry.runMarker);
+      return [{ id: "reconciled-user", email }];
+    },
+    login: async () => ({ access_token: "unused" }),
+  }), /response lost/);
+  assert.deepEqual(registry.users.map((item) => item.id), ["reconciled-user"]);
+  const cleaned = [];
+  const cleanup = await cleanupRegisteredAuthUsers(registry, async (id) => cleaned.push(id), async () => true);
+  assert.deepEqual(cleaned, ["reconciled-user"]);
+  assert.deepEqual(cleanup.failures, []);
+});
+
+test("a rejected cleanup verification remains a harness failure and keeps the fixture registered", async () => {
+  const registry = createAuthFixtureRegistry("ppd-r24-run-cleanup-003");
+  registry.users.push({ id: "stuck-user", email: `${registry.runMarker}-stuck@example.invalid`, status: "registered" });
+  const result = await cleanupRegisteredAuthUsers(registry, async () => {}, async () => false);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.remaining.includes("stuck-user"), true);
+  assert.equal(registry.users[0].status, "registered");
+});
+
+test("a registry cannot silently accept an identity from another run marker", async () => {
+  const registry = createAuthFixtureRegistry("ppd-r24-run-scoped-004");
+  await assert.rejects(createAndRegisterAuthUser({
+    registry,
+    email: "foreign@example.invalid",
+    create: async () => ({ id: "foreign-user", email: "foreign@example.invalid" }),
+    login: async () => ({ access_token: "unused" }),
+  }), /outside this test run marker/);
+  assert.equal(markAuthFixtureDeleted(registry, "foreign-user"), false);
 });

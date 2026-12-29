@@ -6,6 +6,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { verifyPostgresIdentity } from "./database-safety.mjs";
+import { classifyTransactionEnd } from "./transaction-outcome.mjs";
+import { analyzeTaskGraph } from "./task-graph-oracle.mjs";
+import { NOTE_NULL_MATRIX, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
 
 const { Client } = pg;
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -13,6 +16,7 @@ const migrationsDir = resolve(repoRoot, "supabase/migrations");
 const passed = [];
 const failed = [];
 const unrun = [];
+const baselineFindings = [];
 const evidencePath = process.env.PPD_POC_EVIDENCE_LOG;
 let scratchConnectionString;
 
@@ -32,10 +36,18 @@ function check(poc, label, condition, details = {}) {
 async function outcome(client, sql, params = []) {
   try {
     const result = await client.query(sql, params);
-    return { ok: true, rows: result.rows, rowCount: result.rowCount, sqlstate: null };
+    return { ok: true, rows: result.rows, rowCount: result.rowCount, commandTag: result.command ?? null, sqlstate: null };
   } catch (error) {
-    return { ok: false, rows: [], rowCount: null, sqlstate: error.code ?? null, message: error.message };
+    return { ok: false, rows: [], rowCount: null, commandTag: null, sqlstate: error.code ?? null, message: error.message };
   }
+}
+
+function baselineFinding(id, reproduced, expected, actual, details = {}) {
+  const status = reproduced ? "FAIL" : "PASS";
+  const item = { id, status, expected, actual, ...details };
+  baselineFindings.push(item);
+  evidence(id, "baseline_finding", item);
+  return item;
 }
 
 function nativeTarget(value) {
@@ -75,8 +87,12 @@ function psql(env, target, database, file) {
 
 async function begin(client, isolation) {
   await client.query(`begin isolation level ${isolation}`);
-  // Read a relation so REPEATABLE READ / SERIALIZABLE have a database snapshot before a race wait.
+  // Read a relation and record the snapshot before a race wait for REPEATABLE READ / SERIALIZABLE.
   await client.query("select count(*) from poc.tasks");
+  const snapshot = await client.query("select txid_current()::text as transaction_id, txid_current_snapshot()::text as snapshot, pg_backend_pid() as backend_pid");
+  const record = { application_name: client.application_name, isolation: isolation.toUpperCase(), snapshot_captured_at: new Date().toISOString(), ...snapshot.rows[0] };
+  evidence("TRANSACTION", "transaction_started", record);
+  return record;
 }
 
 async function activitySnapshot(observer, names) {
@@ -128,8 +144,23 @@ async function waitForLockCycle(observer, first, second, label, timeoutMs = 800)
 
 async function queryEvidence(client, label, sql, params = []) {
   const result = await outcome(client, sql, params);
-  evidence("SQL", "query_result", { label, sqlstate: result.sqlstate, ok: result.ok, row_count: result.rowCount, message: result.message ?? null });
+  evidence("SQL", "query_result", { label, sqlstate: result.sqlstate, ok: result.ok, command_tag: result.commandTag, row_count: result.rowCount, message: result.message ?? null });
   return result;
+}
+
+async function transactionEnd(client, label, command = "commit") {
+  const result = await queryEvidence(client, label, command);
+  const classification = classifyTransactionEnd(result, command);
+  evidence("TRANSACTION", "transaction_end", {
+    application_name: client.application_name,
+    label,
+    expected_command: command.toUpperCase(),
+    command_tag: classification.commandTag,
+    transaction_status: classification.status,
+    committed: classification.committed,
+    sqlstate: classification.sqlstate,
+  });
+  return { ...result, ...classification };
 }
 
 const prototypeSql = `
@@ -196,6 +227,106 @@ function noteInsertSql(table) {
     values ($1,$2,false,$3,$4,$5,'poc')`;
 }
 
+async function insertPublicTarget(db, type, userId, id, idIsNumber = false) {
+  if (type === "tasks") {
+    return db.query("insert into public.tasks(user_id,id,id_is_number,created_at,updated_at,title,description,status,priority) values($1,$2,$3,now(),now(),'Matrix Task','','todo','low')", [userId, id, idIsNumber]);
+  }
+  if (type === "goals") {
+    return db.query("insert into public.goals(user_id,id,id_is_number,created_at,updated_at,title,description,status) values($1,$2,$3,now(),now(),'Matrix Goal','','active')", [userId, id, idIsNumber]);
+  }
+  return db.query("insert into public.projects(user_id,id,id_is_number,created_at,updated_at,name,description,status) values($1,$2,$3,now(),now(),'Matrix Project','','active')", [userId, id, idIsNumber]);
+}
+
+async function runPublicNoteNullMatrix(db, userA, userB) {
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 8);
+  const targetIds = Object.fromEntries(SUPPORTED_NOTE_LINK_TYPES.map((type) => [type, `matrix-${type}-${suffix}`]));
+  for (const type of SUPPORTED_NOTE_LINK_TYPES) {
+    await insertPublicTarget(db, type, userA, targetIds[type]);
+    await insertPublicTarget(db, type, userB, targetIds[type]);
+  }
+  await insertPublicTarget(db, "tasks", userA, "42", true);
+  await insertPublicTarget(db, "tasks", userA, "42", false);
+  await insertPublicTarget(db, "tasks", userB, `cross-owner-${suffix}`);
+
+  const cases = NOTE_NULL_MATRIX.map((item) => ({
+    ...item,
+    id: item.type === "tasks" && item.id !== null ? targetIds.tasks : item.id,
+  }));
+  const results = [];
+  const insertNote = async (caseItem, operation) => {
+    const noteId = `matrix-${operation.toLowerCase()}-${suffix}-${results.length}`;
+    const params = [userA, noteId, caseItem.type, caseItem.id, caseItem.flag];
+    const sql = `insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+      values($1,$2,false,now(),now(),'matrix','','[]'::jsonb,false,$3,$4,$5)`;
+    const write = await outcome(db, sql, params);
+    const inventory = await db.query("select count(*)::integer as count from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, noteId]);
+    const accepted = write.ok;
+    const expectedAccepted = caseItem.valid;
+    const postcondition = expectedAccepted ? Number(inventory.rows[0].count) === 1 : accepted ? Number(inventory.rows[0].count) === 1 : Number(inventory.rows[0].count) === 0;
+    const item = {
+      operation,
+      case: caseItem.name,
+      linked_entity_type: caseItem.type,
+      linked_entity_id: caseItem.id,
+      linked_entity_id_is_number: caseItem.flag,
+      expected: expectedAccepted ? "accepted" : "rejected",
+      actual: accepted ? "accepted" : "rejected",
+      sqlstate: write.sqlstate,
+      persisted_row_count: inventory.rows[0].count,
+      postcondition,
+    };
+    results.push(item);
+    if (!expectedAccepted && accepted) await db.query("delete from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, noteId]);
+    return item;
+  };
+
+  for (const caseItem of cases) await insertNote(caseItem, "INSERT");
+  const updateId = `matrix-update-${suffix}`;
+  await db.query(`insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
+    values($1,$2,false,now(),now(),'matrix update','','[]'::jsonb,false,'tasks',$3,false)`, [userA, updateId, targetIds.tasks]);
+  for (const caseItem of cases) {
+    const params = [caseItem.type, caseItem.id, caseItem.flag, userA, updateId];
+    const write = await outcome(db, "update public.notes set linked_entity_type=$1,linked_entity_id=$2,linked_entity_id_is_number=$3 where user_id=$4 and id=$5 and id_is_number=false", params);
+    const state = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, updateId]);
+    const accepted = write.ok;
+    const expectedAccepted = caseItem.valid;
+    const expectedState = accepted ? { linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag }
+      : { linked_entity_type: "tasks", linked_entity_id: targetIds.tasks, linked_entity_id_is_number: false };
+    const postcondition = state.rowCount === 1 && Object.entries(expectedState).every(([key, value]) => state.rows[0][key] === value);
+    const item = {
+      operation: "UPDATE",
+      case: caseItem.name,
+      linked_entity_type: caseItem.type,
+      linked_entity_id: caseItem.id,
+      linked_entity_id_is_number: caseItem.flag,
+      expected: expectedAccepted ? "accepted" : "rejected",
+      actual: accepted ? "accepted" : "rejected",
+      sqlstate: write.sqlstate,
+      persisted_state: state.rows[0],
+      postcondition,
+    };
+    results.push(item);
+    if (accepted && !expectedAccepted) await db.query("update public.notes set linked_entity_type='tasks',linked_entity_id=$1,linked_entity_id_is_number=false where user_id=$2 and id=$3 and id_is_number=false", [targetIds.tasks, userA, updateId]);
+  }
+
+  const acceptedInvalid = results.filter((item) => item.expected === "rejected" && item.actual === "accepted");
+  const incomplete = results.length !== 16 || results.some((item) => !item.postcondition);
+  const summary = {
+    expected_case_count: 16,
+    observed_case_count: results.length,
+    accepted_invalid_count: acceptedInvalid.length,
+    invalid_cases_accepted: acceptedInvalid.map((item) => `${item.operation}: ${item.case}`),
+    results,
+    postconditions_verified: !incomplete,
+  };
+  evidence("POC-01", "baseline_null_matrix_result", summary);
+  baselineFinding("DB-02/CF-01", acceptedInvalid.length > 0,
+    "Only all-NULL unlinked and fully valid typed links are accepted by INSERT and UPDATE.",
+    acceptedInvalid.length ? `${acceptedInvalid.length} malformed NULL tuple(s) were accepted.` : "All malformed NULL tuples were rejected.", summary);
+  check("POC-01", "public Note INSERT/UPDATE NULL matrix ran all eight tuples and checked persisted postconditions", !incomplete, summary);
+  return summary;
+}
+
 async function p01(db, observer) {
   const userA = randomUUID();
   const userB = randomUUID();
@@ -206,10 +337,7 @@ async function p01(db, observer) {
     where conrelid in ('poc.notes_generated'::regclass,'poc.notes_shadow'::regclass) and contype='f' order by conname`);
   check("POC-01", "six composite FKs use MATCH SIMPLE and ON DELETE RESTRICT", fks.rowCount === 6 && fks.rows.every((row) => row.confdeltype === "r" && row.confmatchtype === "s"), { foreign_keys: fks.rows });
 
-  const baselineNullBypass = await outcome(db, `insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,
-      linked_entity_type,linked_entity_id,linked_entity_id_is_number)
-    values($1,'poc-null-bypass',false,now(),now(),'POC','','[]'::jsonb,false,null,'dangling',false)`, [userA]);
-  evidence("POC-01", "baseline_null_bypass_finding", { classification: baselineNullBypass.ok ? "FAIL" : "PASS", severity: baselineNullBypass.ok ? "HIGH" : "NONE", description: "Current notes_linked_entity_pair CHECK uses SQL three-valued logic; type NULL plus non-NULL ID must not bypass MATCH SIMPLE", sqlstate: baselineNullBypass.sqlstate, accepted: baselineNullBypass.ok });
+  const nullMatrix = await runPublicNoteNullMatrix(db, userA, userB);
 
   for (const [kind, table] of [["tasks", "tasks"], ["goals", "goals"], ["projects", "projects"]]) {
     for (const model of models) {
@@ -270,15 +398,15 @@ async function p01(db, observer) {
         await begin(deleter, isolation);
         const deletePromise = queryEvidence(deleter, `${suffix} competing delete`, "delete from poc.tasks where user_id=$1 and id=$2 and id_is_number=false", [userA, victim]);
         const blocked = await waitBlocked(observer, deleter.application_name, writer.application_name, suffix);
-        const writerCommit = await queryEvidence(writer, `${suffix} note transaction COMMIT`, "commit");
+        const writerCommit = await transactionEnd(writer, `${suffix} note transaction COMMIT`);
         deleteOutcome = await deletePromise;
-        await outcome(deleter, "rollback");
+        const deleteRollback = await transactionEnd(deleter, `${suffix} target delete ROLLBACK`, "rollback");
         const final = await db.query(`select
           (select count(*)::integer from poc.tasks where user_id=$1 and id=$2 and id_is_number=false) as target_count,
           (select count(*)::integer from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_count,
           (select linked_entity_id from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_target`, [userA, victim, `race-note-${suffix}`]);
         const state = final.rows[0];
-        check("POC-01", `${suffix} observes Note-first blocking and retains linked target`, blocked && writeOutcome.ok && writerCommit.ok && !deleteOutcome.ok && deleteOutcome.sqlstate === "23503" && state.target_count === 1 && state.note_count === 1 && state.note_target === victim, { writer_pid: writerPid, delete_pid: deletePid, delete_sqlstate: deleteOutcome.sqlstate, blocked, final_state: state });
+        check("POC-01", `${suffix} observes Note-first blocking and retains linked target`, blocked && writeOutcome.ok && writerCommit.committed && !deleteOutcome.ok && deleteOutcome.sqlstate === "23503" && deleteRollback.status === "ROLLED BACK" && state.target_count === 1 && state.note_count === 1 && state.note_target === victim, { writer_pid: writerPid, delete_pid: deletePid, delete_sqlstate: deleteOutcome.sqlstate, writer_commit_command_tag: writerCommit.commandTag, delete_rollback_command_tag: deleteRollback.commandTag, blocked, final_state: state });
       } else {
         await begin(deleter, isolation);
         const deletePromise = queryEvidence(deleter, `${suffix} target delete first`, "delete from poc.tasks where user_id=$1 and id=$2 and id_is_number=false", [userA, victim]);
@@ -288,9 +416,9 @@ async function p01(db, observer) {
           ? queryEvidence(writer, `${suffix} competing Note INSERT`, noteInsertSql(model), [userA, `race-note-${suffix}`, "tasks", victim, false])
           : queryEvidence(writer, `${suffix} competing Note UPDATE`, `update poc.${model} set linked_entity_id=$1 where user_id=$2 and id=$3`, [victim, userA, `race-note-${suffix}`]);
         const blocked = await waitBlocked(observer, writer.application_name, deleter.application_name, suffix);
-        const deleterCommit = await queryEvidence(deleter, `${suffix} delete transaction COMMIT`, "commit");
+        const deleterCommit = await transactionEnd(deleter, `${suffix} delete transaction COMMIT`);
         writeOutcome = await writePromise;
-        await outcome(writer, "rollback");
+        const writerRollback = await transactionEnd(writer, `${suffix} note writer ROLLBACK`, "rollback");
         const final = await db.query(`select
           (select count(*)::integer from poc.tasks where user_id=$1 and id=$2 and id_is_number=false) as target_count,
           (select count(*)::integer from poc.${model} where user_id=$1 and id=$3 and id_is_number=false) as note_count,
@@ -298,12 +426,13 @@ async function p01(db, observer) {
         const state = final.rows[0];
         const validFailure = isolation === "read committed" ? writeOutcome.sqlstate === "23503" : ["23503", "40001"].includes(writeOutcome.sqlstate);
         const noteIsUnchanged = operation === "INSERT" ? state.note_count === 0 : state.note_count === 1 && state.note_target === original;
-        check("POC-01", `${suffix} observes delete-first blocking and leaves no new dangling Note`, blocked && deleteResult.ok && deleterCommit.ok && !writeOutcome.ok && validFailure && state.target_count === 0 && noteIsUnchanged, { writer_pid: writerPid, delete_pid: deletePid, writer_sqlstate: writeOutcome.sqlstate, blocked, final_state: state });
+        check("POC-01", `${suffix} observes delete-first blocking and leaves no new dangling Note`, blocked && deleteResult.ok && deleterCommit.committed && !writeOutcome.ok && validFailure && writerRollback.status === "ROLLED BACK" && state.target_count === 0 && noteIsUnchanged, { writer_pid: writerPid, delete_pid: deletePid, writer_sqlstate: writeOutcome.sqlstate, writer_rollback_command_tag: writerRollback.commandTag, blocked, final_state: state });
       }
     } catch (error) {
       failed.push(`POC-01: ${suffix}: ${error.message}`);
       evidence("POC-01", "scenario_error", { scenario: suffix, message: error.message });
-      await outcome(writer, "rollback"); await outcome(deleter, "rollback");
+      await transactionEnd(writer, `${suffix} writer cleanup ROLLBACK`, "rollback");
+      await transactionEnd(deleter, `${suffix} deleter cleanup ROLLBACK`, "rollback");
     } finally {
       await writer.end(); await deleter.end();
     }
@@ -392,28 +521,66 @@ async function p03(db, observer) {
     const b = namedClient(appB);
     await a.connect(); await b.connect();
     try {
-      await begin(a, isolation); await begin(b, isolation);
+      const snapshotA = await begin(a, isolation);
+      const snapshotB = await begin(b, isolation);
       const pidA = (await a.query("select pg_backend_pid() pid")).rows[0].pid;
       const pidB = (await b.query("select pg_backend_pid() pid")).rows[0].pid;
       const one = await queryEvidence(a, `P03 ${isolation} T1 A->B`, "update public.tasks set parent_task_id='b',parent_task_id_is_number=false where user_id=$1 and id='a'", [user]);
       const twoPromise = queryEvidence(b, `P03 ${isolation} T2 B->A`, "update public.tasks set parent_task_id='a',parent_task_id_is_number=false where user_id=$1 and id='b'", [user]);
       const blocked = await waitBlocked(observer, appB, appA, `P03 ${isolation} stale snapshot`);
       const commitA = await queryEvidence(a, `P03 ${isolation} T1 COMMIT`, "commit");
+      const transactionAEnd = classifyTransactionEnd(commitA, "COMMIT");
       const two = await twoPromise;
-      let commitB = { ok: false, sqlstate: two.sqlstate };
-      if (two.ok) commitB = await queryEvidence(b, `P03 ${isolation} T2 COMMIT`, "commit");
-      else await outcome(b, "rollback");
-      const final = await db.query("select id,parent_task_id from public.tasks where user_id=$1 order by id", [user]);
-      const cycle = await db.query(`with recursive w(start_id,current_id) as (
-        select id,parent_task_id from public.tasks where user_id=$1 and parent_task_id is not null
-        union select w.start_id,t.parent_task_id from w join public.tasks t on t.user_id=$1 and t.id=w.current_id where t.parent_task_id is not null
-      ) select exists(select 1 from w where start_id=current_id) as has_cycle`, [user]);
-      const item = { isolation, blocked, t1_update_sqlstate: one.sqlstate, t1_commit_sqlstate: commitA.sqlstate, t2_update_sqlstate: two.sqlstate, t2_commit_sqlstate: commitB.sqlstate, graph_has_cycle: cycle.rows[0].has_cycle, final_rows: final.rows, pids: { t1: pidA, t2: pidB } };
+      let transactionBEnd;
+      if (two.ok) {
+        const commitB = await queryEvidence(b, `P03 ${isolation} T2 COMMIT`, "commit");
+        transactionBEnd = classifyTransactionEnd(commitB, "COMMIT");
+      } else {
+        const rollbackB = await queryEvidence(b, `P03 ${isolation} T2 ROLLBACK`, "rollback");
+        transactionBEnd = classifyTransactionEnd(rollbackB, "ROLLBACK");
+      }
+      const final = await db.query("select user_id,id,id_is_number,parent_task_id,parent_task_id_is_number from public.tasks where user_id=$1 order by id,id_is_number", [user]);
+      const graph = analyzeTaskGraph(final.rows);
+      const item = {
+        isolation: isolation.toUpperCase(),
+        schedule: "T1 writes A->B; T2 takes its snapshot before T1 COMMIT, then writes B->A",
+        snapshot_a: snapshotA,
+        snapshot_b: snapshotB,
+        transaction_a_update_sqlstate: one.sqlstate,
+        transaction_a_commit_sqlstate: commitA.sqlstate,
+        transaction_a_commit_command_tag: transactionAEnd.commandTag,
+        transaction_a_status: transactionAEnd.status,
+        transaction_b_update_sqlstate: two.sqlstate,
+        transaction_b_commit_sqlstate: transactionBEnd.sqlstate,
+        transaction_b_commit_command_tag: transactionBEnd.commandTag,
+        transaction_b_status: transactionBEnd.status,
+        transaction_a_committed: transactionAEnd.committed,
+        transaction_b_committed: transactionBEnd.committed,
+        graph_has_cycle: graph.cycles.length > 0,
+        graph_oracle: graph,
+        final_typed_graph: final.rows,
+        pids: { t1: pidA, t2: pidB },
+      };
       results.push(item);
       evidence("POC-03", "race_result", item);
-      check("POC-03", `${isolation} stale-snapshot schedule captured both transactions and final graph`, blocked && one.ok && (commitA.ok || commitA.sqlstate === "40001") && (two.ok || ["40001", "23514"].includes(two.sqlstate)) && !cycle.rows[0].has_cycle, item);
+      if (isolation === "REPEATABLE READ") {
+        baselineFinding("DB-01/CF-03", transactionAEnd.committed && transactionBEnd.committed && graph.cycles.length > 0,
+          "A REPEATABLE READ stale-snapshot write cannot commit a typed task cycle.",
+          transactionAEnd.committed && transactionBEnd.committed && graph.cycles.length > 0
+            ? "Both transaction COMMIT commands succeeded and the independent typed graph oracle found a cycle."
+            : "The scheduled REPEATABLE READ race did not commit a cycle.",
+          item);
+      }
+      check("POC-03", `${isolation} schedule records snapshot, transaction end command tags, and final typed graph`,
+        blocked && snapshotA.snapshot && snapshotB.snapshot && one.ok
+          && ["COMMITTED", "ABORTED BEFORE COMMIT", "SERIALIZATION FAILURE", "STATEMENT REJECTED"].includes(transactionAEnd.status)
+          && ["COMMITTED", "ABORTED BEFORE COMMIT", "ROLLED BACK", "SERIALIZATION FAILURE", "STATEMENT REJECTED"].includes(transactionBEnd.status)
+          && graph.invalidRows.length === 0,
+        item);
     } finally {
-      await outcome(a, "rollback"); await outcome(b, "rollback"); await a.end(); await b.end();
+      await transactionEnd(a, `P03 ${isolation} T1 cleanup ROLLBACK`, "rollback");
+      await transactionEnd(b, `P03 ${isolation} T2 cleanup ROLLBACK`, "rollback");
+      await a.end(); await b.end();
     }
   }
   return results;
@@ -437,11 +604,12 @@ create trigger tasks_guard_delete before delete on poc_guard.tasks for each stat
 create or replace function poc_guard.check_graph_after_statement() returns trigger language plpgsql set search_path='' as $$
 begin
   if exists (
-    with recursive walk(user_id,start_id,current_id) as (
-      select user_id,id,parent_id from poc_guard.tasks where parent_id is not null
+    with recursive walk(user_id,start_id,start_is_number,current_id,current_is_number) as (
+      select user_id,id,id_is_number,parent_id,parent_id_is_number from poc_guard.tasks where parent_id is not null
       union
-      select w.user_id,w.start_id,t.parent_id from walk w join poc_guard.tasks t on t.user_id=w.user_id and t.id=w.current_id where t.parent_id is not null
-    ) select 1 from walk where start_id=current_id
+      select w.user_id,w.start_id,w.start_is_number,t.parent_id,t.parent_id_is_number from walk w join poc_guard.tasks t
+        on t.user_id=w.user_id and t.id=w.current_id and t.id_is_number=w.current_is_number where t.parent_id is not null
+    ) select 1 from walk where (start_id,start_is_number)=(current_id,current_is_number)
   ) then raise exception 'Task dependency cycle is not allowed' using errcode='23514'; end if;
   return null;
 end $$;
@@ -470,9 +638,14 @@ async function p04(db, observer) {
     has_function_privilege('authenticated','poc_guard.bump_singleton_guard()','execute') as function_access,
     (select prosecdef and proconfig @> array['search_path=""'] from pg_proc where oid='poc_guard.bump_singleton_guard()'::regprocedure) as definer_safe`);
   check("POC-04", "guard table is private and trigger function is SECURITY DEFINER with empty search_path", !privilege.rows[0].guard_access && !privilege.rows[0].function_access && privilege.rows[0].definer_safe, privilege.rows[0]);
-  const authUpdate = await outcome(db, `begin; set local role authenticated; set local request.jwt.claims='{"sub":"${authUser}"}'; update poc_guard.tasks set parent_id='version-a',parent_id_is_number=false where user_id='${authUser}' and id='version-b'; commit`);
-  check("POC-04", "authenticated task write executes SECURITY DEFINER guard trigger under RLS", authUpdate.ok, { sqlstate: authUpdate.sqlstate });
-  if (!authUpdate.ok) await outcome(db, "rollback");
+  await db.query("begin");
+  const roleSet = await outcome(db, "set local role authenticated");
+  const claimsSet = await outcome(db, `set local request.jwt.claims='{"sub":"${authUser}"}'`);
+  const authUpdate = await outcome(db, "update poc_guard.tasks set parent_id='version-a',parent_id_is_number=false where user_id=$1 and id='version-b'", [authUser]);
+  const authUpdateEnd = authUpdate.ok
+    ? await transactionEnd(db, "P04 authenticated graph UPDATE COMMIT")
+    : await transactionEnd(db, "P04 authenticated graph UPDATE ROLLBACK", "rollback");
+  check("POC-04", "authenticated task write executes SECURITY DEFINER guard trigger under RLS", roleSet.ok && claimsSet.ok && authUpdate.ok && authUpdateEnd.committed, { role_set_sqlstate: roleSet.sqlstate, claims_sqlstate: claimsSet.sqlstate, update_sqlstate: authUpdate.sqlstate, command_tag: authUpdateEnd.commandTag });
 
   const staleResults = [];
   for (const isolation of ["read committed", "repeatable read", "serializable"]) {
@@ -488,20 +661,18 @@ async function p04(db, observer) {
       const one = await queryEvidence(a, `P04 ${isolation} T1 A->B`, "update poc_guard.tasks set parent_id='b',parent_id_is_number=false where user_id=$1 and id='a'", [user]);
       const twoPromise = queryEvidence(b, `P04 ${isolation} T2 B->A`, "update poc_guard.tasks set parent_id='a',parent_id_is_number=false where user_id=$1 and id='b'", [user]);
       const blocked = await waitBlocked(observer, appB, appA, `P04 ${isolation} singleton serialization`);
-      const commitA = await queryEvidence(a, `P04 ${isolation} T1 COMMIT`, "commit");
+      const commitA = await transactionEnd(a, `P04 ${isolation} T1 COMMIT`);
       const two = await twoPromise;
-      let commitB = { ok: false, sqlstate: two.sqlstate };
-      if (two.ok) commitB = await queryEvidence(b, `P04 ${isolation} T2 COMMIT`, "commit");
-      else await outcome(b, "rollback");
-      const graph = await db.query(`with recursive w(start_id,current_id) as (
-        select id,parent_id from poc_guard.tasks where user_id=$1 and parent_id is not null
-        union select w.start_id,t.parent_id from w join poc_guard.tasks t on t.user_id=$1 and t.id=w.current_id where t.parent_id is not null
-      ) select exists(select 1 from w where start_id=current_id) as cycle`, [user]);
-      const item = { isolation, blocked, t1_sqlstate: one.sqlstate, t1_commit_sqlstate: commitA.sqlstate, t2_sqlstate: two.sqlstate, t2_commit_sqlstate: commitB.sqlstate, graph_has_cycle: graph.rows[0].cycle };
+      let commitB;
+      if (two.ok) commitB = await transactionEnd(b, `P04 ${isolation} T2 COMMIT`);
+      else commitB = await transactionEnd(b, `P04 ${isolation} T2 ROLLBACK`, "rollback");
+      const graphRows = await db.query("select user_id,id,id_is_number,parent_id as parent_task_id,parent_id_is_number as parent_task_id_is_number from poc_guard.tasks where user_id=$1 order by id,id_is_number", [user]);
+      const graph = analyzeTaskGraph(graphRows.rows);
+      const item = { isolation: isolation.toUpperCase(), blocked, t1_sqlstate: one.sqlstate, t1_commit_sqlstate: commitA.sqlstate, t1_commit_command_tag: commitA.commandTag, t1_status: commitA.status, t2_sqlstate: two.sqlstate, t2_commit_sqlstate: commitB.sqlstate, t2_commit_command_tag: commitB.commandTag, t2_status: commitB.status, graph_has_cycle: graph.cycles.length > 0, typed_graph: graphRows.rows, graph_oracle: graph };
       staleResults.push(item); evidence("POC-04", "stale_snapshot_result", item);
-      check("POC-04", `${isolation} guard race leaves graph acyclic`, blocked && one.ok && commitA.ok && !graph.rows[0].cycle, item);
+      check("POC-04", `${isolation} guard race leaves typed graph acyclic`, blocked && one.ok && commitA.committed && graph.acyclic, item);
       if (isolation !== "read committed") check("POC-04", `${isolation} stale snapshot reports serialization failure`, [two.sqlstate, commitB.sqlstate].includes("40001"), item);
-    } finally { await outcome(a,"rollback"); await outcome(b,"rollback"); await a.end(); await b.end(); }
+    } finally { await transactionEnd(a,`P04 ${isolation} A cleanup ROLLBACK`,"rollback"); await transactionEnd(b,`P04 ${isolation} B cleanup ROLLBACK`,"rollback"); await a.end(); await b.end(); }
   }
 
   // Different users still serialize on the singleton guard.
@@ -518,11 +689,11 @@ async function p04(db, observer) {
   const waiting = b.query("update poc_guard.tasks set parent_id='cross-b',parent_id_is_number=false where user_id=$1 and id='cross-b-child'", [userB]).then((r)=>({ok:true,rowCount:r.rowCount}), (e)=>({ok:false,sqlstate:e.code}));
   const blocked = await waitBlocked(observer,b.application_name,a.application_name,"cross-user singleton contention");
   const secondA = await outcome(a,"update poc_guard.tasks set parent_id='cross-a',parent_id_is_number=false where user_id=$1 and id='cross-a-child2'",[userA]);
-  await a.query("commit");
+  const commitAEnd = await transactionEnd(a, "P04 cross-user transaction A COMMIT");
   const second = await waiting;
   const elapsedMs = Date.now()-waitStart;
-  await outcome(b,"commit");
-  check("POC-04", "cross-user and multi-statement transactions retain guard, log wait, then resume", blocked && secondA.ok && second.ok, { blocked, observed_wait_ms: elapsedMs, a_second_statement: secondA.ok, second });
+  const commitBEnd = await transactionEnd(b,"P04 cross-user transaction B COMMIT");
+  check("POC-04", "cross-user and multi-statement transactions retain guard, log wait, then resume", blocked && secondA.ok && second.ok && commitAEnd.committed && commitBEnd.committed, { blocked, observed_wait_ms: elapsedMs, a_second_statement: secondA.ok, second, a_commit_command_tag: commitAEnd.commandTag, b_commit_command_tag: commitBEnd.commandTag });
   await a.end(); await b.end();
 
   // Oppositely ordered multi-row updates serialize at BEFORE STATEMENT then reject the second cycle atomically.
@@ -537,11 +708,11 @@ async function p04(db, observer) {
   const multiTwoPromise = outcome(multiB,`with chosen as (select id from poc_guard.tasks where user_id=$1 and id in ('left-b','right-b') order by id desc for update)
     update poc_guard.tasks t set parent_id=case t.id when 'left-b' then 'left-a' else 'right-a' end,parent_id_is_number=false where t.user_id=$1 and t.id in (select id from chosen)`,[multiUser]);
   const multiBlocked = await waitBlocked(observer,multiB.application_name,multiA.application_name,"opposite-order multi-row update");
-  await multiA.query("commit");
+  const multiAEnd = await transactionEnd(multiA, "P04 opposite-order multi-row A COMMIT");
   const multiTwo = await multiTwoPromise;
-  await outcome(multiB,"rollback");
+  const multiBEnd = await transactionEnd(multiB,"P04 opposite-order multi-row B ROLLBACK","rollback");
   const multiRows = await db.query("select id,parent_id from poc_guard.tasks where user_id=$1 order by id",[multiUser]);
-  check("POC-04", "opposite-order multi-row updates serialize and second statement rolls back as a unit", multiOne.ok && multiBlocked && !multiTwo.ok && multiTwo.sqlstate === "23514" && multiRows.rows.filter((r)=>r.parent_id!==null).length===2, { blocked:multiBlocked, second_sqlstate:multiTwo.sqlstate, final_rows:multiRows.rows });
+  check("POC-04", "opposite-order multi-row updates serialize and second statement rolls back as a unit", multiOne.ok && multiBlocked && multiAEnd.committed && !multiTwo.ok && multiTwo.sqlstate === "23514" && multiBEnd.status === "ROLLED BACK" && multiRows.rows.filter((r)=>r.parent_id!==null).length===2, { blocked:multiBlocked, second_sqlstate:multiTwo.sqlstate, a_commit_command_tag:multiAEnd.commandTag, b_rollback_command_tag:multiBEnd.commandTag, final_rows:multiRows.rows });
   await multiA.end(); await multiB.end();
 
   const orderUser = randomUUID();
@@ -558,11 +729,13 @@ async function p04(db, observer) {
       select id from poc_guard.tasks where user_id=$1 and id in ('order-a-child','order-b-child') order by id desc for update)
     update poc_guard.tasks t set parent_id=null,parent_id_is_number=null where t.user_id=$1 and t.id in(select id from chosen)`, [orderUser]);
   const orderBlocked = await waitBlocked(observer, orderB.application_name, orderA.application_name, "opposite row-lock ordering");
-  await orderA.query("commit");
+  const orderAEnd = await transactionEnd(orderA,"P04 row-lock ordering transaction A COMMIT");
   const orderTwo = await orderTwoPromise;
-  if (orderTwo.ok) await outcome(orderB, "commit"); else await outcome(orderB, "rollback");
+  const orderBEnd = orderTwo.ok
+    ? await transactionEnd(orderB,"P04 row-lock ordering transaction B COMMIT")
+    : await transactionEnd(orderB,"P04 row-lock ordering transaction B ROLLBACK","rollback");
   const orderRows = await db.query("select id,parent_id from poc_guard.tasks where user_id=$1 and id like 'order-%-child' order by id", [orderUser]);
-  check("POC-04", "opposing explicit row acquisition order across multi-row UPDATEs is serialized before row locks", orderOne.ok && orderBlocked && orderTwo.ok && orderRows.rows.every((row)=>row.parent_id===null), { first_sqlstate:orderOne.sqlstate, second_sqlstate:orderTwo.sqlstate, blocked:orderBlocked, final_rows:orderRows.rows });
+  check("POC-04", "opposing explicit row acquisition order across multi-row UPDATEs is serialized before row locks", orderOne.ok && orderBlocked && orderTwo.ok && orderAEnd.committed && orderBEnd.committed && orderRows.rows.every((row)=>row.parent_id===null), { first_sqlstate:orderOne.sqlstate, second_sqlstate:orderTwo.sqlstate, a_commit_command_tag:orderAEnd.commandTag, b_commit_command_tag:orderBEnd.commandTag, blocked:orderBlocked, final_rows:orderRows.rows });
   await orderA.end(); await orderB.end();
 
   // Explicit row locks taken before the graph UPDATE can form a new lock-order cycle.
@@ -577,14 +750,12 @@ async function p04(db, observer) {
   const lockTwoPromise = outcome(lockB,"update poc_guard.tasks set parent_id='lock-b',parent_id_is_number=false where user_id=$1 and id='lock-a'",[lockUser]);
   const lockCycleObserved = await waitForLockCycle(observer,lockA.application_name,lockB.application_name,"explicit row locks then graph updates");
   const [lockOne,lockTwo] = await Promise.all([lockOnePromise,lockTwoPromise]);
-  if (lockOne.ok) await outcome(lockA,"commit"); else await outcome(lockA,"rollback");
-  if (lockTwo.ok) await outcome(lockB,"commit"); else await outcome(lockB,"rollback");
-  evidence("POC-04","explicit_lock_deadlock_result",{t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,blocked:lockOneBlocked,circular_wait_observed:lockCycleObserved,classification:[lockOne.sqlstate,lockTwo.sqlstate].includes("40P01")?"opposing explicit row-lock deadlock":"no 40P01 observed"});
-  const lockGraph=await db.query(`with recursive w(start_id,current_id) as (
-    select id,parent_id from poc_guard.tasks where user_id=$1 and parent_id is not null
-    union select w.start_id,t.parent_id from w join poc_guard.tasks t on t.user_id=$1 and t.id=w.current_id where t.parent_id is not null
-  ) select exists(select 1 from w where start_id=current_id) as cycle`,[lockUser]);
-  check("POC-04","explicit row-lock schedule is distinct from A1/A2 and leaves graph acyclic", lockOneBlocked && ([lockOne.sqlstate,lockTwo.sqlstate].includes("40P01") || (lockOne.ok && lockTwo.ok)) && !lockGraph.rows[0].cycle, { t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,circular_wait_observed:lockCycleObserved,graph_has_cycle:lockGraph.rows[0].cycle });
+  const lockOneEnd = lockOne.ok ? await transactionEnd(lockA,"P04 explicit row-lock A COMMIT") : await transactionEnd(lockA,"P04 explicit row-lock A ROLLBACK","rollback");
+  const lockTwoEnd = lockTwo.ok ? await transactionEnd(lockB,"P04 explicit row-lock B COMMIT") : await transactionEnd(lockB,"P04 explicit row-lock B ROLLBACK","rollback");
+  evidence("POC-04","explicit_lock_deadlock_result",{t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,t1_command_tag:lockOneEnd.commandTag,t2_command_tag:lockTwoEnd.commandTag,blocked:lockOneBlocked,circular_wait_observed:lockCycleObserved,classification:[lockOne.sqlstate,lockTwo.sqlstate].includes("40P01")?"opposing explicit row-lock deadlock":"no 40P01 observed"});
+  const lockGraphRows=await db.query("select user_id,id,id_is_number,parent_id as parent_task_id,parent_id_is_number as parent_task_id_is_number from poc_guard.tasks where user_id=$1 order by id,id_is_number",[lockUser]);
+  const lockGraph=analyzeTaskGraph(lockGraphRows.rows);
+  check("POC-04","explicit row-lock schedule is distinct from A1/A2 and leaves typed graph acyclic", lockOneBlocked && ([lockOne.sqlstate,lockTwo.sqlstate].includes("40P01") || (lockOne.ok && lockTwo.ok)) && lockGraph.acyclic, { t1_sqlstate:lockOne.sqlstate,t2_sqlstate:lockTwo.sqlstate,circular_wait_observed:lockCycleObserved,typed_graph:lockGraphRows.rows,graph_oracle:lockGraph });
   await lockA.end(); await lockB.end();
 
   // Replace only the scratch database's per-user row lock trigger with the POC's
@@ -637,9 +808,11 @@ async function p04(db, observer) {
       }
       const writer = queryEvidence(b, `${suffix} ${kind} ${operation} competes with Auth DELETE`, sql, params);
       const blocked = await waitBlocked(observer, appB, appA, `${suffix}: Auth DELETE vs ${kind} ${operation}`);
-      const authCommit = await queryEvidence(a, `${suffix} Auth DELETE COMMIT`, "commit");
+      const authCommit = await transactionEnd(a, `${suffix} Auth DELETE COMMIT`);
       const write = await writer;
-      if (write.ok) await outcome(b, "commit"); else await outcome(b, "rollback");
+      const writeEnd = write.ok
+        ? await transactionEnd(b, `${suffix} concurrent write COMMIT`)
+        : await transactionEnd(b, `${suffix} concurrent write ROLLBACK`, "rollback");
       const remaining = await db.query(`select (select count(*)::integer from auth.users where id=$1) as auth_users,
         (select count(*)::integer from public.tasks where user_id=$1) as tasks,
         (select count(*)::integer from public.notes where user_id=$1) as notes`, [user]);
@@ -647,10 +820,11 @@ async function p04(db, observer) {
       const expected = kind === "task" && operation === "INSERT" ? !write.ok && write.sqlstate === "23503"
         : kind === "note" && operation === "INSERT" ? !write.ok && write.sqlstate === "23503"
           : write.ok && write.rowCount === 0;
-      evidence("POC-04", "auth_delete_race_result", { kind, operation, blocked, auth_delete_sqlstate: deleteAuth.sqlstate, auth_commit_sqlstate: authCommit.sqlstate, writer_sqlstate: write.sqlstate, writer_row_count: write.rowCount, final_state: remaining.rows[0] });
-      check("POC-04", `Auth DELETE vs ${kind} ${operation} serializes without an integrity leak`, deleteAuth.ok && authCommit.ok && blocked && expected && empty, { blocked, writer_sqlstate: write.sqlstate, writer_row_count: write.rowCount, final_state: remaining.rows[0] });
+      evidence("POC-04", "auth_delete_race_result", { kind, operation, blocked, auth_delete_sqlstate: deleteAuth.sqlstate, auth_commit_sqlstate: authCommit.sqlstate, auth_commit_command_tag: authCommit.commandTag, writer_sqlstate: write.sqlstate, writer_command_tag: writeEnd.commandTag, writer_row_count: write.rowCount, final_state: remaining.rows[0] });
+      check("POC-04", `Auth DELETE vs ${kind} ${operation} serializes without an integrity leak`, deleteAuth.ok && authCommit.committed && blocked && expected && empty && (write.ok ? writeEnd.committed : writeEnd.status === "ROLLED BACK"), { blocked, writer_sqlstate: write.sqlstate, auth_command_tag: authCommit.commandTag, writer_command_tag: writeEnd.commandTag, writer_row_count: write.rowCount, final_state: remaining.rows[0] });
     } finally {
-      await outcome(a, "rollback"); await outcome(b, "rollback");
+      await transactionEnd(a, `${suffix} auth-delete A cleanup ROLLBACK`, "rollback");
+      await transactionEnd(b, `${suffix} auth-delete B cleanup ROLLBACK`, "rollback");
       await a.end(); await b.end();
     }
   }
@@ -664,6 +838,9 @@ async function main() {
   const admin = new Client({ connectionString: target.url.toString(), application_name: "ppd-architecture-poc-admin" });
   const database = `ppd_poc_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   let created = false;
+  let runtimeComplete = false;
+  let scratchCleanupStatus = "NOT RUN";
+  const cleanupFailures = [];
   try {
     await admin.connect();
     const identity = await verifyPostgresIdentity(admin, { mode: "native-postgres", database: "postgres", host: target.host, port: target.port });
@@ -692,17 +869,62 @@ async function main() {
       await db.query(guardSql);
       await p04(db,observer);
     } finally { await observer.end(); await db.end(); }
-    evidence("SUMMARY","native_poc",{pass_count:passed.length,fail_count:failed.length,unrun,failures:failed});
-    if(failed.length) process.exitCode=1;
+    runtimeComplete = true;
   } finally {
     if(created) {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",[database]).catch(()=>{});
-      await admin.query(`drop database "${database}"`);
-      const remaining=await admin.query("select count(*)::integer count from pg_database where datname=$1",[database]);
-      evidence("RUNTIME","scratch_cleanup",{database,drop_exit_code:0,remaining:remaining.rows[0].count});
-      if(remaining.rows[0].count!==0) throw new Error(`Scratch database ${database} remains after cleanup.`);
+      try {
+        const terminated = await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",[database]);
+        evidence("RUNTIME","scratch_connections_terminated",{database, count:terminated.rowCount});
+      } catch (error) {
+        cleanupFailures.push(`Could not terminate scratch database connections: ${error.message}`);
+      }
+      try {
+        await admin.query(`drop database "${database}"`);
+        const remaining=await admin.query("select count(*)::integer count from pg_database where datname=$1",[database]);
+        scratchCleanupStatus = remaining.rows[0].count === 0 ? "PASS" : "FAIL";
+        evidence("RUNTIME","scratch_cleanup",{database,drop_exit_code:0,remaining:remaining.rows[0].count,status:scratchCleanupStatus});
+        if(remaining.rows[0].count!==0) cleanupFailures.push(`Scratch database ${database} remains after cleanup.`);
+      } catch (error) {
+        scratchCleanupStatus = "FAIL";
+        cleanupFailures.push(`Scratch database drop/inventory failed: ${error.message}`);
+        evidence("RUNTIME","scratch_cleanup",{database,drop_exit_code:1,status:"FAIL",message:error.message});
+      }
     }
-    await admin.end().catch(()=>{});
+    try {
+      await admin.end();
+    } catch (error) {
+      scratchCleanupStatus = "FAIL";
+      cleanupFailures.push(`Admin connection close failed: ${error.message}`);
+    }
+    const candidateStatus = failed.length ? "FAIL" : unrun.length ? "INCONCLUSIVE" : passed.length ? "PASS" : "NOT RUN";
+    const requiredBaseline = ["DB-02/CF-01", "DB-01/CF-03"];
+    const baselineStatus = baselineFindings.some((item) => item.status === "FAIL")
+      ? "FAIL"
+      : requiredBaseline.every((id) => baselineFindings.some((item) => item.id === id && item.status === "PASS"))
+        ? "PASS"
+        : "INCONCLUSIVE";
+    const harnessStatus = cleanupFailures.length || scratchCleanupStatus === "FAIL"
+      ? "FAIL"
+      : runtimeComplete && scratchCleanupStatus === "PASS"
+        ? "PASS"
+        : "INCONCLUSIVE";
+    const databaseGate = baselineStatus === "FAIL" || candidateStatus === "FAIL" || harnessStatus !== "PASS" ? "FAIL" : "PASS";
+    evidence("SUMMARY","summary",{
+      overall_status:databaseGate,
+      baseline_invariant_status:baselineStatus,
+      baseline_findings:baselineFindings,
+      candidate_prototype_status:candidateStatus,
+      harness_execution_status:harnessStatus,
+      database_quality_gate:databaseGate,
+      pass_count:passed.length,
+      fail_count:failed.length,
+      unrun,
+      failures:failed,
+      cleanup_failures:cleanupFailures,
+      scratch_cleanup_status:scratchCleanupStatus,
+      runtime_complete:runtimeComplete,
+    });
+    if(databaseGate!=="PASS" || cleanupFailures.length) process.exitCode=1;
   }
 }
 

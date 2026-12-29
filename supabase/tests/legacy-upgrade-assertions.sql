@@ -8,6 +8,10 @@ begin
   end if;
   select count(*) into row_count from public.tasks where id in ('legacy-cycle-a','legacy-cycle-b');
   if row_count <> 2 then raise exception 'legacy cycle tasks were lost'; end if;
+  if not exists (select 1 from public.tasks where user_id='42000000-0000-4000-8000-000000000001'
+      and id='1.0' and id_is_number and parent_task_id='legacy-auth-parent' and parent_task_id_is_number=false) then
+    raise exception 'legacy Auth deletion child fixture or parent reference changed';
+  end if;
   select count(*) into row_count from public.projects where user_id='42000000-0000-4000-8000-000000000001'
     and id_is_number and not private.is_canonical_js_number_id(id);
   if row_count <> 2 then raise exception 'numeric alias preflight expected 2 rows, found %', row_count; end if;
@@ -33,6 +37,8 @@ begin
   if constraint_validated then raise exception 'numeric ID constraint unexpectedly validated over legacy aliases'; end if;
   select convalidated into constraint_validated from pg_catalog.pg_constraint where conname='notes_tags_nonblank';
   if constraint_validated then raise exception 'tags constraint unexpectedly validated over legacy empty tag'; end if;
+  select convalidated into constraint_validated from pg_catalog.pg_constraint where conname='tasks_numeric_id_canonical';
+  if constraint_validated then raise exception 'Auth deletion child fixture expected tasks_numeric_id_canonical to remain NOT VALID'; end if;
   select convalidated into constraint_validated from pg_catalog.pg_constraint where conname='tasks_no_self_parent';
   if not constraint_validated then raise exception 'unrelated self-parent constraint failed to validate'; end if;
 

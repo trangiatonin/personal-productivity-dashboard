@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser } from "./auth-fixtures.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry } from "./auth-fixtures.mjs";
 import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
@@ -131,10 +131,11 @@ function payloadFor(collection, userId, id, privateMarker, now) {
 }
 
 async function createUser(baseUrl, serviceKey, anonKey, suffix, label, registry) {
-  const email = `env063-${suffix}-${label}@example.invalid`;
+  const email = `${registry.runMarker}-${label}@example.invalid`;
   const password = `${randomBytes(32).toString("base64url")}Aa9!`;
   const createdUser = await createAndRegisterAuthUser({
     registry,
+    email,
     create: async () => {
       const created = await apiRequest(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users", {
         method: "POST",
@@ -143,6 +144,13 @@ async function createUser(baseUrl, serviceKey, anonKey, suffix, label, registry)
       });
       expectStatus(created.response, 200, "Auth admin user creation");
       return created.value?.user ?? created.value;
+    },
+    reconcile: async ({ email: exactEmail }) => {
+      const list = await apiRequest(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100", { label: "current-run Auth fixture reconciliation" });
+      expectStatus(list.response, 200, "current-run Auth fixture reconciliation");
+      const users = Array.isArray(list.value) ? list.value : list.value?.users;
+      if (!Array.isArray(users)) throw new Error("Auth fixture reconciliation returned no user inventory.");
+      return users.filter((user) => user.email === exactEmail);
     },
     login: async (user) => {
       const login = await apiRequest(baseUrl, anonKey, null, "/auth/v1/token?grant_type=password", {
@@ -167,6 +175,27 @@ async function deleteUser(baseUrl, serviceKey, userId) {
   if (response.status !== 200 && response.status !== 204) {
     throw new Error(`Auth fixture cleanup expected HTTP 200 or 204, got ${response.status}`);
   }
+}
+
+async function usersForRunMarker(baseUrl, serviceKey, marker) {
+  const result = await apiRequest(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100", { label: "Auth fixture marker inventory" });
+  expectStatus(result.response, 200, "Auth fixture marker inventory");
+  const users = Array.isArray(result.value) ? result.value : result.value?.users;
+  if (!Array.isArray(users)) throw new Error("Auth fixture marker inventory returned no user list.");
+  return users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${marker}-`));
+}
+
+async function verifyUserAndCollectionsAbsent(baseUrl, serviceKey, db, userId) {
+  const auth = await apiRequest(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users/${userId}`, { label: "verify Auth fixture deletion" });
+  const collectionSql = collections.map((table) => `(select count(*)::integer from public.${table} where user_id=$1) as ${table}`).join(",");
+  const state = await db.query(`select ${collectionSql}`, [userId]);
+  return auth.response.status === 404 && Object.values(state.rows[0]).every((count) => Number(count) === 0);
+}
+
+async function fixtureCollectionsAfter(db, userId) {
+  const collectionSql = collections.map((table) => `(select count(*)::integer from public.${table} where user_id=$1) as ${table}`).join(",");
+  const result = await db.query(`select ${collectionSql}`, [userId]);
+  return result.rows[0];
 }
 
 async function exerciseCollection({ baseUrl, anonKey, serviceKey, userA, userB, suffix, collection }) {
@@ -384,7 +413,7 @@ async function main() {
 
   const db = new Client({ connectionString: databaseUrl, application_name: "ppd-env063-postgrest-http" });
   const suffix = randomUUID().replaceAll("-", "");
-  const users = [];
+  const users = createAuthFixtureRegistry(`env063-${suffix}`);
   let fixtureTableCreated = false;
   let fixtureTableDropped = false;
   const cleanupErrors = [];
@@ -397,6 +426,9 @@ async function main() {
   try {
     await db.connect();
     await verifyPostgresIdentity(db, databaseTarget);
+    const priorMarkerUsers = await usersForRunMarker(baseUrl, serviceKey, users.runMarker);
+    verify(priorMarkerUsers.length === 0, "unique Auth run marker has no prior users");
+    console.log(`AUTH FIXTURE INVENTORY BEFORE: marker=${users.runMarker} matching_users=${priorMarkerUsers.length}`);
     const userA = await createUser(baseUrl, serviceKey, anonKey, suffix, "a", users);
     const userB = await createUser(baseUrl, serviceKey, anonKey, suffix, "b", users);
     verify(userA.token !== userB.token, "two independent Auth users receive distinct JWTs");
@@ -597,16 +629,41 @@ async function main() {
         console.error(`CLEANUP ERROR: could not remove this run's fixture table (${error.message}).`);
       }
     }
-    userCleanup = await cleanupRegisteredAuthUsers(users, (id) => deleteUser(baseUrl, serviceKey, id));
+    userCleanup = await cleanupRegisteredAuthUsers(users, (id) => deleteUser(baseUrl, serviceKey, id),
+      (id) => verifyUserAndCollectionsAbsent(baseUrl, serviceKey, db, id));
     for (const failure of userCleanup.failures) {
       cleanupErrors.push(failure.error);
       console.error(`CLEANUP ERROR: Auth fixture user ${failure.id} was not deleted (${failure.error.message}).`);
     }
-    await db.end().catch(() => {});
+    let markerUsersAfter = [];
+    let collectionRowsAfter = {};
+    try {
+      markerUsersAfter = await usersForRunMarker(baseUrl, serviceKey, users.runMarker);
+      for (const user of users.users) collectionRowsAfter[user.id] = await fixtureCollectionsAfter(db, user.id);
+      if (markerUsersAfter.length || userCleanup.remaining.length || Object.values(collectionRowsAfter).some((countsForUser) => Object.values(countsForUser).some((count) => Number(count) !== 0))) {
+        cleanupErrors.push(new Error("Current-run Auth or collection rows remained after verified cleanup."));
+      }
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (fixtureTableCreated) {
+      try {
+        const inventory = await db.query("select to_regclass($1) as table_name", [`public.${tableName}`]);
+        if (inventory.rows[0].table_name !== null) cleanupErrors.push(new Error("Current-run temporary PostgREST fixture table remains."));
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    try {
+      await db.end();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
     const statusSummary = [...counts.entries()].sort((a, b) => a[0] - b[0]).map(([status, count]) => `${status}=${count}`).join(" ");
     console.log(`HTTP ASSERTIONS: ${httpAssertions}`);
     console.log(`HTTP STATUS CODES: ${statusSummary || "none"}`);
-    console.log(`CLEANUP: created_auth_users=${users.length} deleted_auth_users=${userCleanup.deleted.length} failed_auth_user_deletions=${userCleanup.failures.length} fixture_table=${fixtureTableCreated ? (fixtureTableDropped ? "dropped" : "not-dropped") : "not-created"}`);
+    console.log(`AUTH FIXTURE INVENTORY AFTER: marker=${users.runMarker} marker_users=${markerUsersAfter.length} rows=${JSON.stringify(collectionRowsAfter)}`);
+    console.log(`CLEANUP: created_auth_users=${users.users.length} deleted_auth_users=${userCleanup.deleted.length} remaining_auth_users=${userCleanup.remaining.length} failed_auth_user_deletions=${userCleanup.failures.length} fixture_table=${fixtureTableCreated ? (fixtureTableDropped ? "dropped" : "not-dropped") : "not-created"}`);
     console.log(`HTTP INTEGRATION RESULT: ${executionError || cleanupErrors.length ? "FAIL" : "PASS"}`);
   }
 

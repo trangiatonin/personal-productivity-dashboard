@@ -8,95 +8,227 @@ import {
   validateLocalSupabaseApiTarget,
   verifyPostgresIdentity,
 } from "./database-safety.mjs";
+import {
+  cleanupRegisteredAuthUsers,
+  createAndRegisterAuthUser,
+  createAuthFixtureRegistry,
+  markAuthFixtureDeleted,
+} from "./auth-fixtures.mjs";
 
 const { Client } = pg;
+const COLLECTIONS = Object.freeze(["tasks", "habits", "goals", "notes", "finance", "projects"]);
 
-async function createUser(baseUrl, serviceKey, email) {
-  const response = await fetch(`${baseUrl}/auth/v1/admin/users`, {
-    method: "POST",
-    headers: {
-      apikey: serviceKey,
-      authorization: `Bearer ${serviceKey}`,
-      "content-type": "application/json",
+async function adminUsersByEmail(baseUrl, serviceKey, email) {
+  const matches = [];
+  for (let page = 1; page <= 100; page += 1) {
+    const url = new URL("/auth/v1/admin/users", baseUrl);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("perPage", "100");
+    const response = await fetch(url, {
+      headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error(`Auth fixture reconciliation returned HTTP ${response.status}.`);
+    const payload = await response.json();
+    const users = Array.isArray(payload) ? payload : payload.users;
+    if (!Array.isArray(users)) throw new Error("Auth fixture reconciliation response did not contain a user list.");
+    matches.push(...users.filter((user) => user.email === email));
+    if (users.length < 100) break;
+  }
+  return matches;
+}
+
+async function adminUsersByRunMarker(baseUrl, serviceKey, runMarker) {
+  const matches = [];
+  for (let page = 1; page <= 100; page += 1) {
+    const url = new URL("/auth/v1/admin/users", baseUrl);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("perPage", "100");
+    const response = await fetch(url, {
+      headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error(`Auth run-marker inventory returned HTTP ${response.status}.`);
+    const payload = await response.json();
+    const users = Array.isArray(payload) ? payload : payload.users;
+    if (!Array.isArray(users)) throw new Error("Auth run-marker inventory response did not contain a user list.");
+    matches.push(...users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${runMarker}-`)));
+    if (users.length < 100) break;
+  }
+  return matches;
+}
+
+async function createRegisteredUser(baseUrl, anonKey, serviceKey, registry, label) {
+  const email = `${registry.runMarker}-${label}@example.invalid`;
+  const password = `${randomUUID()}-Aa9!`;
+  return createAndRegisterAuthUser({
+    registry,
+    email,
+    create: async () => {
+      const response = await fetch(`${baseUrl}/auth/v1/admin/users`, {
+        method: "POST",
+        headers: {
+          apikey: serviceKey,
+          authorization: `Bearer ${serviceKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email, password, email_confirm: true }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const body = await response.text();
+      let user;
+      try { user = JSON.parse(body); } catch { throw new Error(`Auth user create response could not be parsed (HTTP ${response.status}).`); }
+      if (response.status !== 200 || typeof user.id !== "string") {
+        throw new Error(`Auth user create did not return an identified user (HTTP ${response.status}).`);
+      }
+      return { id: user.id, email: user.email ?? email };
     },
-    body: JSON.stringify({ email, password: `${randomUUID()}-Aa9!`, email_confirm: true }),
+    reconcile: ({ email: exactEmail }) => adminUsersByEmail(baseUrl, serviceKey, exactEmail),
+    login: async () => {
+      const response = await fetch(`${baseUrl}/auth/v1/token?grant_type=password`, {
+        method: "POST",
+        headers: { apikey: anonKey, "content-type": "application/json" },
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const result = await response.json();
+      if (response.status !== 200) throw new Error(`Auth fixture login returned HTTP ${response.status}.`);
+      return result;
+    },
   });
-  const result = await response.json();
-  assert.equal(response.status, 200, `Auth user creation returned HTTP ${response.status}`);
-  return result.id;
 }
 
 async function deleteUser(baseUrl, serviceKey, userId) {
   const response = await fetch(`${baseUrl}/auth/v1/admin/users/${userId}`, {
     method: "DELETE",
     headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
+    signal: AbortSignal.timeout(5000),
   });
-  assert.ok(response.ok, `Auth user deletion returned HTTP ${response.status}`);
+  if (response.status !== 200 && response.status !== 204 && response.status !== 404) {
+    throw new Error(`Auth cleanup returned HTTP ${response.status}.`);
+  }
 }
 
-test("Supabase Auth admin deletion removes only the selected user's six collections", { timeout: 30000 }, async () => {
+async function fixtureInventory(db, userIds) {
+  if (!userIds.length) return { auth_users: 0, collections: Object.fromEntries(COLLECTIONS.map((table) => [table, 0])) };
+  const counts = {};
+  const params = [userIds];
+  const collectionSql = COLLECTIONS.map((table) => `(select count(*)::integer from public.${table} where user_id=any($1::uuid[])) as ${table}`).join(",");
+  const result = await db.query(`select (select count(*)::integer from auth.users where id=any($1::uuid[])) as auth_users,${collectionSql}`, params);
+  for (const table of COLLECTIONS) counts[table] = result.rows[0][table];
+  return { auth_users: result.rows[0].auth_users, collections: counts };
+}
+
+async function authUserIsAbsent(baseUrl, serviceKey, userId) {
+  const response = await fetch(`${baseUrl}/auth/v1/admin/users/${userId}`, {
+    headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
+    signal: AbortSignal.timeout(5000),
+  });
+  return response.status === 404;
+}
+
+test("Supabase Auth deletion removes only selected user's six collections and verifies current-run cleanup", { timeout: 60000 }, async (t) => {
   const baseUrl = process.env.SUPABASE_URL;
+  const anonKey = process.env.SUPABASE_ANON_KEY;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const connectionString = process.env.SUPABASE_DB_URL;
-  assert.ok(baseUrl && serviceKey && connectionString, "Set SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_DB_URL from local Supabase CLI output");
+  assert.ok(baseUrl && anonKey && serviceKey && connectionString, "Set local Supabase URL, keys, and database URL from the local test runner");
 
   const apiTarget = validateLocalSupabaseApiTarget(baseUrl);
   const databaseTarget = validateDatabaseTestTarget(connectionString);
   assert.equal(apiTarget.port, LOCAL_SUPABASE.apiPort, "Auth API must use the configured local Supabase port");
 
-  const suffix = randomUUID();
-  const db = new Client({ connectionString, application_name: "ppd-451-auth-deletion-test" });
-  await db.connect();
+  const registry = createAuthFixtureRegistry(`ppd-r24-${randomUUID()}`);
+  const db = new Client({ connectionString, application_name: "ppd-r24-auth-deletion-test" });
   let userA;
   let userB;
-
+  let primaryFailure;
+  let cleanupResult;
   try {
-    await verifyPostgresIdentity(db, databaseTarget);
-    userA = await createUser(baseUrl, serviceKey, `${suffix}-a@example.invalid`);
-    userB = await createUser(baseUrl, serviceKey, `${suffix}-b@example.invalid`);
-    for (const [userId, suffixLetter] of [[userA, "a"], [userB, "b"]]) {
-      const projectId = `project-${suffixLetter}`;
-      const goalId = `goal-${suffixLetter}`;
-      const taskId = `task-${suffixLetter}`;
+    await db.connect();
+    const identity = await verifyPostgresIdentity(db, databaseTarget);
+    t.diagnostic(`Auth fixture run marker ${registry.runMarker}; verified local PostgreSQL ${identity.server_version_num}.`);
+    const initialUsers = await adminUsersByRunMarker(baseUrl, serviceKey, registry.runMarker);
+    const initial = await fixtureInventory(db, initialUsers.map((user) => user.id));
+    assert.equal(initialUsers.length, 0, "The unique run marker has no pre-existing Auth users");
+    console.log(`AUTH FIXTURE INVENTORY BEFORE: ${JSON.stringify({ marker: registry.runMarker, user_ids: initialUsers.map((user) => user.id), inventory: initial })}`);
+
+    userA = await createRegisteredUser(baseUrl, anonKey, serviceKey, registry, "owner-a");
+    userB = await createRegisteredUser(baseUrl, anonKey, serviceKey, registry, "owner-b");
+    for (const [fixture, suffix] of [[userA, "a"], [userB, "b"]]) {
+      const projectId = `${registry.runMarker}-project-${suffix}`;
+      const goalId = `${registry.runMarker}-goal-${suffix}`;
+      const taskId = `${registry.runMarker}-task-${suffix}`;
       await db.query(
-        "insert into public.projects (user_id, id, id_is_number, created_at, updated_at, name, description, status) values ($1, $2, false, now(), now(), 'Project', '', 'active')",
-        [userId, projectId],
+        "insert into public.projects (user_id,id,id_is_number,created_at,updated_at,name,description,status) values ($1,$2,false,now(),now(),'Project','', 'active')",
+        [fixture.id, projectId],
       );
       await db.query(
-        "insert into public.goals (user_id, id, id_is_number, created_at, updated_at, title, description, status) values ($1, $2, false, now(), now(), 'Goal', '', 'active')",
-        [userId, goalId],
+        "insert into public.goals (user_id,id,id_is_number,created_at,updated_at,title,description,status) values ($1,$2,false,now(),now(),'Goal','','active')",
+        [fixture.id, goalId],
       );
       await db.query(
-        "insert into public.tasks (user_id, id, id_is_number, created_at, updated_at, title, description, status, priority, project_id, project_id_is_number, goal_id, goal_id_is_number) values ($1, $2, false, now(), now(), 'Task', '', 'todo', 'low', $3, false, $4, false)",
-        [userId, taskId, projectId, goalId],
+        "insert into public.tasks (user_id,id,id_is_number,created_at,updated_at,title,description,status,priority,project_id,project_id_is_number,goal_id,goal_id_is_number) values ($1,$2,false,now(),now(),'Task','','todo','low',$3,false,$4,false)",
+        [fixture.id, taskId, projectId, goalId],
       );
       await db.query(
-        "insert into public.habits (user_id, id, id_is_number, created_at, updated_at, name, description, unit, is_archived, start_date, schedule, target) values ($1, $2, false, now(), now(), 'Habit', '', '', false, current_date, '{}'::jsonb, '{}'::jsonb)",
-        [userId, `habit-${suffixLetter}`],
+        "insert into public.habits (user_id,id,id_is_number,created_at,updated_at,name,description,unit,is_archived,start_date,schedule,target) values ($1,$2,false,now(),now(),'Habit','','',false,current_date,'{}'::jsonb,'{}'::jsonb)",
+        [fixture.id, `${registry.runMarker}-habit-${suffix}`],
       );
       await db.query(
-        "insert into public.finance (user_id, id, id_is_number, created_at, updated_at, type, amount_minor, currency, description, occurred_at, project_id, project_id_is_number) values ($1, $2, false, now(), now(), 'expense', 1, 'VND', '', now(), $3, false)",
-        [userId, `finance-${suffixLetter}`, projectId],
+        "insert into public.finance (user_id,id,id_is_number,created_at,updated_at,type,amount_minor,currency,description,occurred_at,project_id,project_id_is_number) values ($1,$2,false,now(),now(),'expense',1,'VND','',now(),$3,false)",
+        [fixture.id, `${registry.runMarker}-finance-${suffix}`, projectId],
       );
       await db.query(
-        "insert into public.notes (user_id, id, id_is_number, created_at, updated_at, title, content, tags, is_pinned, linked_entity_type, linked_entity_id, linked_entity_id_is_number) values ($1, $2, false, now(), now(), '', '', '[]'::jsonb, false, 'tasks', $3, false)",
-        [userId, `note-${suffixLetter}`, taskId],
+        "insert into public.notes (user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number) values ($1,$2,false,now(),now(),'','','[]'::jsonb,false,'tasks',$3,false)",
+        [fixture.id, `${registry.runMarker}-note-${suffix}`, taskId],
       );
     }
+    const beforeDeletion = await fixtureInventory(db, [userA.id, userB.id]);
+    assert.deepEqual(beforeDeletion, {
+      auth_users: 2,
+      collections: { tasks: 2, habits: 2, goals: 2, notes: 2, finance: 2, projects: 2 },
+    });
+    console.log(`AUTH FIXTURE INVENTORY READY: ${JSON.stringify({ marker: registry.runMarker, user_ids: [userA.id, userB.id], before: beforeDeletion })}`);
 
-    await deleteUser(baseUrl, serviceKey, userA);
-
-    for (const table of ["tasks", "habits", "goals", "notes", "finance", "projects"]) {
-      const { rows } = await db.query(`select count(*)::integer as count from public.${table} where user_id = $1`, [userA]);
-      assert.equal(rows[0].count, 0, `Auth deletion removed User A ${table}`);
-      const { rows: otherRows } = await db.query(`select count(*)::integer as count from public.${table} where user_id = $1`, [userB]);
-      assert.equal(otherRows[0].count, 1, `Auth deletion preserved User B ${table}`);
-    }
-    const { rows } = await db.query("select count(*)::integer as count from auth.users where id = $1", [userA]);
-    assert.equal(rows[0].count, 0, "Auth user row was deleted");
+    await deleteUser(baseUrl, serviceKey, userA.id);
+    const userAAbsent = await authUserIsAbsent(baseUrl, serviceKey, userA.id);
+    const afterDeleteA = await fixtureInventory(db, [userA.id, userB.id]);
+    assert.equal(userAAbsent, true, "Auth user A was deleted through the local Auth API");
+    assert.deepEqual(afterDeleteA, {
+      auth_users: 1,
+      collections: { tasks: 1, habits: 1, goals: 1, notes: 1, finance: 1, projects: 1 },
+    });
+    assert.equal(markAuthFixtureDeleted(registry, userA.id), true);
+    t.diagnostic(`Auth deletion removed User A's six collections and preserved User B's rows: ${JSON.stringify(afterDeleteA)}.`);
+  } catch (error) {
+    primaryFailure = error;
   } finally {
-    if (userA) await deleteUser(baseUrl, serviceKey, userA).catch(() => {});
-    if (userB) await deleteUser(baseUrl, serviceKey, userB).catch(() => {});
-    await db.end();
+    cleanupResult = await cleanupRegisteredAuthUsers(
+      registry,
+      (id) => deleteUser(baseUrl, serviceKey, id),
+      async (id) => {
+        const apiAbsent = await authUserIsAbsent(baseUrl, serviceKey, id);
+        const remaining = await fixtureInventory(db, [id]);
+        return apiAbsent && remaining.auth_users === 0 && Object.values(remaining.collections).every((count) => Number(count) === 0);
+      },
+    );
+    const afterCleanup = await fixtureInventory(db, registry.users.map((fixture) => fixture.id));
+    const authAfterCleanup = await adminUsersByRunMarker(baseUrl, serviceKey, registry.runMarker);
+    if (authAfterCleanup.length || afterCleanup.auth_users || Object.values(afterCleanup.collections).some((count) => Number(count) !== 0)) {
+      cleanupResult.failures.push({ id: "run-marker-inventory", error: new Error("Current-run Auth or collection fixtures remain after cleanup.") });
+    }
+    console.log(`AUTH FIXTURE INVENTORY AFTER: ${JSON.stringify({ marker: registry.runMarker, deleted_ids: cleanupResult.deleted, remaining_ids: cleanupResult.remaining, inventory: afterCleanup, cleanup_failures: cleanupResult.failures.map(({ id }) => id) })}`);
+    try {
+      await db.end();
+    } catch (error) {
+      cleanupResult.failures.push({ id: "database-connection", error });
+    }
   }
+  if (cleanupResult.failures.length) {
+    const cleanupError = new AggregateError(cleanupResult.failures.map((item) => item.error), "Auth fixture cleanup failed or inventory could not be verified.");
+    if (primaryFailure) throw new AggregateError([primaryFailure, cleanupError], "Auth deletion assertions and fixture cleanup both failed.");
+    throw cleanupError;
+  }
+  if (primaryFailure) throw primaryFailure;
 });

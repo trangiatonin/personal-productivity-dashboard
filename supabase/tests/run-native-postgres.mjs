@@ -85,6 +85,25 @@ function migrationSequence(migrations, firstIndex, lastIndex) {
   return migrations.slice(firstIndex, lastIndex + 1);
 }
 
+async function runNodeRegression(script, database, label, targetUrl) {
+  const url = new URL(targetUrl.toString());
+  url.pathname = `/${database}`;
+  const env = {
+    ...process.env,
+    PPD_TEST_ENV: "native-postgres",
+    PPD_TEST_DATABASE_NAME: database,
+    SUPABASE_DB_URL: url.toString(),
+  };
+  console.log(`COMMAND: node ${relative(repoRoot, script).replaceAll("\\", "/")} database=${database}`);
+  const child = await new Promise((resolvePromise, rejectPromise) => {
+    const processTest = spawn(process.execPath, [script], { cwd: repoRoot, env, stdio: "inherit" });
+    processTest.once("error", rejectPromise);
+    processTest.once("close", (code, signal) => resolvePromise({ code, signal }));
+  });
+  console.log(`EXIT CODE: ${child.code ?? `signal ${child.signal}`} (${label})`);
+  if (child.code !== 0) throw new Error(`${label} exited with code ${child.code ?? child.signal}.`);
+}
+
 async function main() {
   const adminTarget = parseAdminUrl(process.env.PPD_PG_URL);
   const admin = new Client({ connectionString: adminTarget.url.toString(), application_name: "ppd-env061-runner-admin" });
@@ -142,6 +161,13 @@ async function main() {
         }
         await psql(legacyDatabase, { file: resolve(testsDir, "legacy-upgrade-assertions.sql") });
 
+        await runNodeRegression(
+          resolve(testsDir, "legacy-auth-deletion.mjs"),
+          legacyDatabase,
+          "legacy Auth deletion regression",
+          adminTarget.url,
+        );
+
         const concurrentTarget = new URL(adminTarget.url.toString());
         concurrentTarget.pathname = `/${freshDatabase}`;
         const env = {
@@ -166,7 +192,7 @@ async function main() {
     });
     console.log(`PASS: native fresh migration, legacy upgrade, ${assertionCount} PostgreSQL assertions, and concurrency regressions; both scratch databases cleaned.`);
   } finally {
-    if (connected) await admin.end().catch(() => {});
+    if (connected) await admin.end();
   }
 }
 

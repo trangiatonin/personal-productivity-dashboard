@@ -88,8 +88,13 @@ jobs:
         env:
           PPD_EVIDENCE_LOG: ${{ runner.temp }}/native-concurrency-evidence.jsonl
         run: |
-          set -o pipefail
+          set -euo pipefail
+          set +e
           npm run test:db:native 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
+          runtime_exit="${PIPESTATUS[0]}"
+          set -e
+          printf 'exit_code=%s\n' "$runtime_exit" >> "$GITHUB_OUTPUT"
+          exit "$runtime_exit"
 
       - name: Run native PostgreSQL architecture POC in an owned scratch database
         id: architecture_poc
@@ -97,8 +102,13 @@ jobs:
         env:
           PPD_POC_EVIDENCE_LOG: ${{ runner.temp }}/architecture-poc-native.jsonl
         run: |
-          set -o pipefail
+          set -euo pipefail
+          set +e
           npm run test:db:poc:native 2>&1 | tee "$RUNNER_TEMP/architecture-poc-native.log"
+          runtime_exit="${PIPESTATUS[0]}"
+          set -e
+          printf 'exit_code=%s\n' "$runtime_exit" >> "$GITHUB_OUTPUT"
+          exit "$runtime_exit"
 
       - name: Verify migration-failure cleanup on scratch databases
         id: failure_injection
@@ -150,6 +160,8 @@ jobs:
         env:
           NATIVE_RESULT: ${{ steps.native.outcome }}
           ARCHITECTURE_POC_RESULT: ${{ steps.architecture_poc.outcome }}
+          ARCHITECTURE_POC_EXIT_CODE: ${{ steps.architecture_poc.outputs.exit_code }}
+          NATIVE_EXIT_CODE: ${{ steps.native.outputs.exit_code }}
           FAILURE_RESULT: ${{ steps.failure_injection.outcome }}
           CLEANUP_RESULT: ${{ steps.cleanup.outcome }}
         run: |
@@ -162,6 +174,7 @@ jobs:
           const log = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
           const migrations = log.match(/MIGRATION INVENTORY \((\d+), timestamp order\): ([^\r\n]+)/);
           const evidencePath = `${process.env.RUNNER_TEMP}/native-concurrency-evidence.jsonl`;
+          const pocEvidencePath = `${process.env.RUNNER_TEMP}/architecture-poc-native.jsonl`;
           const remainingPath = `${process.env.RUNNER_TEMP}/native-scratch-remaining.txt`;
           const remaining = existsSync(remainingPath) ? readFileSync(remainingPath, 'utf8').trim() : 'NOT VERIFIED';
           const runtimeIdentity = `Ubuntu 24.04; Node ${process.version}; PostgreSQL server_version_num ${process.env.PPD_PG_SERVER_VERSION ?? 'NOT OBSERVED'}; loopback port ${process.env.PPD_PG_SERVER_PORT ?? 'NOT OBSERVED'}`;
@@ -170,6 +183,8 @@ jobs:
             runtime: {
               log,
               evidence: existsSync(evidencePath) ? readFileSync(evidencePath, 'utf8') : '',
+              pocEvidence: existsSync(pocEvidencePath) ? readFileSync(pocEvidencePath, 'utf8') : '',
+              exitCode: process.env.NATIVE_EXIT_CODE?.trim() ? Number(process.env.NATIVE_EXIT_CODE) : undefined,
               remaining,
               identity: runtimeIdentity,
               migrations: migrations ? `${migrations[1]} discovered (${migrations[2]})` : 'NOT OBSERVED',
@@ -177,6 +192,8 @@ jobs:
             stepOutcome: process.env.NATIVE_RESULT,
             failureInjection: process.env.FAILURE_RESULT,
             cleanup: process.env.CLEANUP_RESULT,
+            architecturePocOutcome: process.env.ARCHITECTURE_POC_RESULT,
+            architecturePocExitCode: process.env.ARCHITECTURE_POC_EXIT_CODE?.trim() ? Number(process.env.ARCHITECTURE_POC_EXIT_CODE) : undefined,
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/native.md`, report, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
@@ -197,6 +214,15 @@ jobs:
             ${{ runner.temp }}/architecture-poc-native.jsonl
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Enforce native database quality gate
+        if: always() && steps.native_evidence.outcome == 'success'
+        run: |
+          set -euo pipefail
+          if ! grep -Fq -- '- Database Quality Gate: PASS' "$RUNNER_TEMP/ci-evidence/native.md"; then
+            echo 'Native database quality gate is not PASS; see the evidence artifact and step summary.' >&2
+            exit 1
+          fi
 
   supabase-local:
     name: Fresh Supabase stack, pgTAP, Auth, and concurrency
@@ -285,8 +311,13 @@ jobs:
           PPD_EVIDENCE_LOG: ${{ runner.temp }}/local-concurrency-evidence.jsonl
           PPD_POC_HTTP_EVIDENCE_LOG: ${{ runner.temp }}/architecture-poc-http.jsonl
         run: |
-          set -o pipefail
+          set -euo pipefail
+          set +e
           npm run test:db 2>&1 | tee "$RUNNER_TEMP/supabase-runtime.log"
+          runtime_exit="${PIPESTATUS[0]}"
+          set -e
+          printf 'exit_code=%s\n' "$runtime_exit" >> "$GITHUB_OUTPUT"
+          exit "$runtime_exit"
 
       - name: Stop this job's local Supabase stack
         id: stop
@@ -310,6 +341,7 @@ jobs:
           START_RESULT: ${{ steps.start.outcome }}
           MIGRATIONS_RESULT: ${{ steps.migrations.outcome }}
           TEST_RESULT: ${{ steps.local_tests.outcome }}
+          TEST_EXIT_CODE: ${{ steps.local_tests.outputs.exit_code }}
           STOP_RESULT: ${{ steps.stop.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/ci-evidence"
@@ -328,6 +360,7 @@ jobs:
             : [];
           const architectureSummary = architectureEvents.find((event) => event.event === 'summary');
           const architectureStatus = architectureSummary?.status ?? (architectureEvents.some((event) => event.status === 'INCONCLUSIVE') ? 'INCONCLUSIVE' : 'NOT OBSERVED');
+          const architectureExit = runtimeLog.match(/^POSTGREST POC EXIT CODE: (-?\d+)$/m);
           const report = localEvidence({
             commit: process.env.GITHUB_SHA,
             runtime: {
@@ -343,6 +376,10 @@ jobs:
             migrations: process.env.MIGRATIONS_RESULT,
             tests: process.env.TEST_RESULT,
             stop: process.env.STOP_RESULT,
+            testExitCode: process.env.TEST_EXIT_CODE?.trim() ? Number(process.env.TEST_EXIT_CODE) : undefined,
+            httpPoc: existsSync(architecturePath) ? readFileSync(architecturePath, 'utf8') : '',
+            httpPocOutcome: process.env.TEST_RESULT === 'skipped' ? 'skipped' : (architectureStatus === 'NOT OBSERVED' ? undefined : (architectureStatus === 'PASS' ? 'success' : 'failure')),
+            httpPocExitCode: architectureExit ? Number(architectureExit[1]) : undefined,
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/supabase-local.md`, report, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
@@ -364,3 +401,12 @@ jobs:
             ${{ runner.temp }}/ci-evidence/architecture-poc-http.md
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Enforce local database quality gate
+        if: always() && steps.local_evidence.outcome == 'success'
+        run: |
+          set -euo pipefail
+          if ! grep -Fq -- '- Database Quality Gate: PASS' "$RUNNER_TEMP/ci-evidence/supabase-local.md"; then
+            echo 'Local database quality gate is not PASS; see the evidence artifact and step summary.' >&2
+            exit 1
+          fi

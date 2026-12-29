@@ -12,6 +12,14 @@ values
  ('42000000-0000-4000-8000-000000000001','legacy-cycle-a',false,now(),now(),'A','','todo','low','legacy-cycle-b',false),
  ('42000000-0000-4000-8000-000000000001','legacy-cycle-b',false,now(),now(),'B','','todo','low','legacy-cycle-a',false);
 
+-- Preserve a parent reference on a row that will violate a NOT VALID CHECK
+-- added by the next migration. The Auth-delete runtime regression observes
+-- whether cleanup's parent=NULL UPDATE rechecks that legacy constraint.
+insert into public.tasks (user_id,id,id_is_number,created_at,updated_at,title,description,status,priority,parent_task_id,parent_task_id_is_number)
+values
+ ('42000000-0000-4000-8000-000000000001','legacy-auth-parent',false,now(),now(),'Auth parent','','todo','low',null,null),
+ ('42000000-0000-4000-8000-000000000001','1.0',true,now(),now(),'Legacy invalid numeric child','','todo','low','legacy-auth-parent',false);
+
 -- Simulate rows left by legacy bulk import/replication paths that bypassed
 -- the original polymorphic trigger before the corrective migration existed.
 set session_replication_role = replica;
