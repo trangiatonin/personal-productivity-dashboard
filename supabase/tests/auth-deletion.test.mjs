@@ -223,10 +223,10 @@ test("Supabase Auth deletion removes only selected user's six collections and ve
       if (authAfterCleanup.length || afterCleanup.auth_users || Object.values(afterCleanup.collections).some((count) => Number(count) !== 0)) {
         cleanupResult.failures.push({ id: "run-marker-inventory", error: new Error("Current-run Auth or collection fixtures remain after cleanup.") });
       }
-      console.log(`AUTH FIXTURE INVENTORY AFTER: ${JSON.stringify({ marker: registry.runMarker, deleted_ids: cleanupResult.deleted, remaining_ids: cleanupResult.remaining, inventory: afterCleanup, auth_marker_count: authAfterCleanup.length, cleanup_failures: cleanupResult.failures.map(({ id }) => id) })}`);
+      console.log(`AUTH DELETION FIXTURE INVENTORY AFTER: ${JSON.stringify({ suite: "auth-deletion", marker: registry.runMarker, deleted_ids: cleanupResult.deleted, remaining_ids: cleanupResult.remaining, inventory: afterCleanup, auth_marker_count: authAfterCleanup.length, cleanup_failures: cleanupResult.failures.map(({ id }) => id) })}`);
     } catch (error) {
       cleanupResult.failures.push({ id: "run-marker-inventory", error });
-      console.error(`AUTH FIXTURE INVENTORY AFTER: verification failed (${error.message})`);
+      console.error(`AUTH DELETION FIXTURE INVENTORY AFTER: verification failed (${error.message})`);
     }
   }
   if (cleanupResult.failures.length) {

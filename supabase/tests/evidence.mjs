@@ -13,6 +13,8 @@ export const REQUIRED_EVIDENCE_MANIFEST = Object.freeze({
   supabase: Object.freeze(["http_rls", "auth", "local_invariants"]),
 });
 const BASELINE_FINDING_IDS = Object.freeze(["DB-02/CF-01", "DB-01/CF-03", "DB-03/CF-02 A1", "DB-03/CF-02 A2"]);
+const COLLECTION_INVENTORY_KEYS = Object.freeze(["tasks", "habits", "goals", "notes", "finance", "projects"]);
+const FIXTURE_INVENTORY_KEYS = Object.freeze(["auth_users", "tasks", "habits", "goals", "notes", "finance", "projects"]);
 
 export function classifyResult(stepOutcome, observedResult) {
   if (!stepOutcome || stepOutcome === "skipped") return RESULT.NOT_RUN;
@@ -31,6 +33,32 @@ export function stepResult(stepOutcome) {
 
 function matchValue(log, expression, fallback = "NOT OBSERVED") {
   return log.match(expression)?.[1] ?? fallback;
+}
+
+function isZeroCount(value) {
+  return (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) && Number(value) === 0;
+}
+
+function hasExactZeroInventory(inventory, keys) {
+  return inventory && typeof inventory === "object" && !Array.isArray(inventory)
+    && keys.every((key) => Object.hasOwn(inventory, key) && isZeroCount(inventory[key]));
+}
+
+export function parseNodeTestReporterSummary(log) {
+  const source = String(log ?? "");
+  const records = new Map();
+  const expression = /^\s*(?:ℹ\s+|#\s*)(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$/gim;
+  for (const match of source.matchAll(expression)) {
+    const key = match[1].toLowerCase();
+    records.set(key, [...(records.get(key) ?? []), Number(match[2])]);
+  }
+  const required = ["tests", "pass", "fail"];
+  const unique = [...required, "cancelled", "skipped", "todo"].every((key) => (records.get(key)?.length ?? 0) <= 1)
+    && required.every((key) => records.get(key)?.length === 1);
+  const counts = Object.fromEntries(["tests", "pass", "fail", "cancelled", "skipped", "todo"].map((key) => [key, records.get(key)?.[0] ?? 0]));
+  const accounted = counts.pass + counts.fail + counts.cancelled + counts.skipped + counts.todo;
+  const complete = unique && Object.values(counts).every(Number.isInteger) && accounted === counts.tests;
+  return { complete, counts, format: source.match(/^\s*ℹ\s+tests\s+\d+\s*$/m) ? "node-spec" : source.match(/^\s*#\s+tests\s+\d+\s*$/m) ? "tap" : "unknown" };
 }
 
 export function parseJsonlEvidence(jsonl) {
@@ -74,45 +102,86 @@ export function parseSuiteTerminalSummary(jsonl, suite) {
   };
 }
 
-export function parseHttpEvidence(log, stepOutcome) {
+export function parseHttpEvidence(log, stepOutcome, suiteExitCode) {
   const source = String(log ?? "");
   const resultLines = source.match(/^HTTP INTEGRATION RESULT: (PASS|FAIL)$/gm) ?? [];
   const assertionLines = source.match(/^HTTP ASSERTIONS: (\d+)$/gm) ?? [];
   const statusLines = source.match(/^HTTP STATUS CODES: (.+)$/gm) ?? [];
   const cleanupLines = source.match(/^CLEANUP: (.+)$/gm) ?? [];
+  const inventoryLines = source.split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line.startsWith("HTTP FIXTURE INVENTORY AFTER:") || line.startsWith("AUTH FIXTURE INVENTORY AFTER: marker="));
   const coverage = source.split(/\r?\n/).map((line) => line.trim())
     .filter((line) => /^(?:RLS ISOLATION MATRIX|ROLE BOUNDARIES|NEW TABLE POLICY|REFERENTIAL INTEGRITY|PRIVATE FUNCTIONS):/.test(line));
   const requiredCoverage = ["RLS ISOLATION MATRIX", "ROLE BOUNDARIES", "NEW TABLE POLICY", "REFERENTIAL INTEGRITY", "PRIVATE FUNCTIONS"];
   const coverageComplete = requiredCoverage.every((label) => coverage.filter((line) => line.startsWith(`${label}:`)).length === 1);
   const cleanup = cleanupLines.length === 1 ? cleanupLines[0].slice("CLEANUP:".length).trim() : "NOT OBSERVED";
-  const cleanupComplete = /created_auth_users=\d+ deleted_auth_users=\d+ remaining_auth_users=0 failed_auth_user_deletions=0 fixture_table=(?:dropped|not-created)$/.test(cleanup);
+  const cleanupMatch = cleanup.match(/^created_auth_users=(\d+) deleted_auth_users=(\d+) remaining_auth_users=(\d+) failed_auth_user_deletions=(\d+) fixture_table=(dropped|not-created)$/);
+  const cleanupCounts = cleanupMatch ? cleanupMatch.slice(1, 5).map(Number) : [];
+  const cleanupComplete = Boolean(cleanupMatch)
+    && cleanupCounts[0] === cleanupCounts[1] + cleanupCounts[2]
+    && cleanupCounts[2] === 0 && cleanupCounts[3] === 0;
+  let fixtureInventory;
+  if (inventoryLines.length === 1) {
+    const line = inventoryLines[0];
+    const legacyPayload = line.slice(line.indexOf(":") + 1).trim();
+    if (legacyPayload.startsWith("marker=")) {
+      const match = legacyPayload.match(/^marker=(\S+) marker_users=(\d+) rows=(\{.*\})$/);
+      if (match) {
+        try { fixtureInventory = { marker: match[1], marker_users: Number(match[2]), rows: JSON.parse(match[3]) }; } catch { fixtureInventory = undefined; }
+      }
+    } else {
+      try { fixtureInventory = JSON.parse(legacyPayload); } catch { fixtureInventory = undefined; }
+    }
+  }
+  const rows = fixtureInventory?.rows;
+  const rowInventories = rows && typeof rows === "object" && !Array.isArray(rows) ? Object.values(rows) : [];
+  const inventoryComplete = inventoryLines.length === 1
+    && (inventoryLines[0].startsWith("HTTP FIXTURE INVENTORY AFTER:")
+      ? fixtureInventory?.suite === "postgrest-rls-http"
+      : fixtureInventory?.suite === undefined)
+    && typeof fixtureInventory?.marker === "string" && fixtureInventory.marker.length > 0
+    && fixtureInventory?.marker_users === 0
+    && rowInventories.length === cleanupCounts[0]
+    && rowInventories.every((row) => hasExactZeroInventory(row, COLLECTION_INVENTORY_KEYS));
   const assertions = assertionLines.length === 1 ? Number(assertionLines[0].split(":")[1].trim()) : NaN;
   const counts = statusLines.length === 1 ? statusLines[0].slice("HTTP STATUS CODES:".length).trim() : "";
+  const statusEntries = counts && counts !== "none"
+    ? counts.split(/\s+/).map((entry) => entry.match(/^(\d{3})=(\d+)$/)).filter(Boolean)
+    : [];
+  const statusCountsValid = counts !== "none" && statusEntries.length > 0
+    && statusEntries.length === counts.split(/\s+/).length
+    && new Set(statusEntries.map((entry) => entry[1])).size === statusEntries.length
+    && statusEntries.every((entry) => Number(entry[1]) >= 100 && Number(entry[1]) <= 599 && Number(entry[2]) > 0);
   const summaryComplete = resultLines.length === 1 && assertionLines.length === 1 && Number.isInteger(assertions) && assertions > 0
-    && statusLines.length === 1 && counts !== "" && counts !== "none"
-    && cleanupComplete && coverageComplete;
+    && statusLines.length === 1 && statusCountsValid
+    && cleanupComplete && coverageComplete && inventoryComplete;
   const observed = resultLines.length === 1 ? resultLines[0].split(": ")[1] : null;
+  const actualExit = suiteExitCode === undefined ? (stepOutcome === "success" ? 0 : undefined) : Number(suiteExitCode);
   const result = !stepOutcome || stepOutcome === "skipped"
     ? RESULT.NOT_RUN
-    : observed === RESULT.FAIL || (observed === RESULT.PASS && !cleanupComplete)
+    : observed === RESULT.FAIL || (actualExit !== undefined && actualExit !== 0)
       ? RESULT.FAIL
-      : observed === RESULT.PASS && summaryComplete && stepOutcome === "success"
+      : observed === RESULT.PASS && ((cleanupLines.length === 1 && !cleanupComplete)
+        || (inventoryLines.length === 1 && !inventoryComplete))
+        ? RESULT.FAIL
+      : observed === RESULT.PASS && summaryComplete && actualExit === 0
         ? RESULT.PASS
-        : observed === RESULT.PASS && stepOutcome === "failure"
-          ? RESULT.INCONCLUSIVE
-          : RESULT.INCONCLUSIVE;
+        : RESULT.INCONCLUSIVE;
   return {
     assertions: Number.isInteger(assertions) ? String(assertions) : "NOT OBSERVED",
     statuses: counts || "NOT OBSERVED",
     result,
     coverage,
     cleanup,
+    cleanupComplete,
+    fixtureInventoryComplete: inventoryComplete,
+    suiteExitCode: actualExit ?? null,
     complete: summaryComplete,
     summaryCount: resultLines.length,
   };
 }
 
-export function parsePgTapEvidence(log, stepOutcome) {
+export function parsePgTapEvidence(log, stepOutcome, suiteExitCode) {
   const source = String(log ?? "");
   const assertionLines = source.split(/\r?\n/).map((line) => line.trim())
     .filter((line) => /^(?:not )?ok\s+\d+(?:\s+-|\s|$)/.test(line));
@@ -122,44 +191,56 @@ export function parsePgTapEvidence(log, stepOutcome) {
   const passed = assertionLines.filter((line) => /^ok\s+\d+/.test(line)).length;
   const failed = assertionLines.filter((line) => /^not ok\s+\d+/.test(line)).length;
   const observed = resultLines.length === 1 ? resultLines[0].split(":")[1].trim() : null;
-  const assertions = summaryCount ?? (assertionLines.length ? String(assertionLines.length) : "NOT OBSERVED");
-  const complete = summaryLines.length === 1 && resultLines.length === 1 && Number(summaryCount) === assertionLines.length
-    && passed + failed === assertionLines.length;
-  const result = failed > 0 || observed === RESULT.FAIL
+  const assertionCount = summaryCount === null ? NaN : Number(summaryCount);
+  const hasDetailedAssertions = assertionLines.length > 0;
+  const detailsAgree = !hasDetailedAssertions || (assertionCount === assertionLines.length && passed + failed === assertionLines.length);
+  const complete = summaryLines.length === 1 && resultLines.length === 1 && Number.isInteger(assertionCount) && assertionCount > 0
+    && detailsAgree && (observed !== RESULT.PASS || !hasDetailedAssertions || failed === 0);
+  const actualExit = suiteExitCode === undefined ? (stepOutcome === "success" ? 0 : undefined) : Number(suiteExitCode);
+  const result = failed > 0 || resultLines.includes("Result: FAIL")
+    || (actualExit !== undefined && actualExit !== 0)
     ? RESULT.FAIL
-    : observed === RESULT.PASS && complete && stepOutcome === "success"
+    : observed === RESULT.PASS && complete && actualExit === 0
       ? RESULT.PASS
-      : observed === RESULT.PASS && stepOutcome === "failure"
-        ? RESULT.INCONCLUSIVE
       : (!stepOutcome || stepOutcome === "skipped" ? RESULT.NOT_RUN : RESULT.INCONCLUSIVE);
   return {
-    assertions,
-    passed,
+    assertions: Number.isInteger(assertionCount) ? String(assertionCount) : "NOT OBSERVED",
+    passed: hasDetailedAssertions ? passed : (observed === RESULT.PASS && complete ? assertionCount : 0),
     failed,
     result: result === RESULT.PASS && failed > 0 ? RESULT.FAIL : result,
     complete,
+    evidenceLevel: hasDetailedAssertions ? "individual_assertions_and_pg_prove_summary" : "pg_prove_suite_summary_only",
+    suiteExitCode: actualExit ?? null,
     summaryCount: summaryLines.length,
     resultCount: resultLines.length,
   };
 }
 
 export function parseAuthFixtureEvidence(log, stepOutcome) {
-  const lines = String(log ?? "").split(/\r?\n/)
-    .map((line) => line.replace(/^\s*#\s?/, "").trim())
-    .filter((line) => line.startsWith("AUTH FIXTURE INVENTORY AFTER:"));
+  const lines = String(log ?? "").split(/\r?\n/).map((line) => line.replace(/^\s*#\s?/, "").trim())
+    .filter((line) => line.startsWith("AUTH DELETION FIXTURE INVENTORY AFTER:")
+      || line.startsWith("AUTH FIXTURE INVENTORY AFTER: {")
+      || line.startsWith("AUTH FIXTURE INVENTORY AFTER: verification failed"));
   if (!stepOutcome || stepOutcome === "skipped") return { status: RESULT.NOT_RUN, complete: true, count: lines.length };
   if (lines.length !== 1) return { status: RESULT.INCONCLUSIVE, complete: false, count: lines.length };
-  const raw = lines[0].slice("AUTH FIXTURE INVENTORY AFTER:".length).trim();
+  const separator = lines[0].indexOf(":");
+  const raw = lines[0].slice(separator + 1).trim();
   let inventory;
   try { inventory = JSON.parse(raw); } catch { return { status: RESULT.INCONCLUSIVE, complete: false, count: lines.length }; }
   const collections = inventory.inventory?.collections;
-  const complete = Array.isArray(inventory.deleted_ids)
+  const legacyAuthShape = lines[0].startsWith("AUTH FIXTURE INVENTORY AFTER:") && inventory.suite === undefined
+    && Array.isArray(inventory.deleted_ids) && Array.isArray(inventory.remaining_ids)
+    && inventory.inventory && Object.hasOwn(inventory, "auth_marker_count");
+  const hasSuiteIdentity = inventory.suite === "auth-deletion" || legacyAuthShape;
+  const validDeleted = Array.isArray(inventory.deleted_ids)
+    && new Set(inventory.deleted_ids).size === inventory.deleted_ids.length;
+  const complete = hasSuiteIdentity && validDeleted
     && Array.isArray(inventory.remaining_ids)
     && Array.isArray(inventory.cleanup_failures)
     && inventory.remaining_ids.length === 0
     && inventory.cleanup_failures.length === 0
-    && inventory.inventory?.auth_users === 0
-    && collections && Object.values(collections).every((count) => Number(count) === 0)
+    && isZeroCount(inventory.inventory?.auth_users)
+    && hasExactZeroInventory(collections, COLLECTION_INVENTORY_KEYS)
     && Number(inventory.auth_marker_count) === 0;
   return { status: complete ? RESULT.PASS : RESULT.FAIL, complete, count: lines.length, inventory };
 }
@@ -171,8 +252,8 @@ export function parseLocalSuiteExitCodes(log, testExitCode) {
   try { codes = JSON.parse(records[0].slice(records[0].indexOf(":") + 1).trim()); } catch { return { complete: false, consistent: false, codes: null, count: records.length }; }
   const keys = ["pgTap", "authAndConcurrency", "postgrestRlsHttp", "architecturePoc"];
   const complete = keys.every((key) => Number.isInteger(codes[key]) && codes[key] >= 0);
-  const consistent = complete && Number.isInteger(Number(testExitCode))
-    && (Number(testExitCode) === 0 ? keys.every((key) => codes[key] === 0) : keys.some((key) => codes[key] !== 0));
+  const expectedAggregateExit = complete && keys.every((key) => codes[key] === 0) ? 0 : 1;
+  const consistent = complete && Number.isInteger(Number(testExitCode)) && Number(testExitCode) === expectedAggregateExit;
   return { complete, consistent, codes, count: records.length };
 }
 
@@ -236,6 +317,31 @@ export function parseScenarioEvidence(jsonl, stepOutcome) {
   };
 }
 
+export function verifyScenarioReporterAgreement(log, scenarioEvidence, additionalPassingTests = 0) {
+  const reporter = parseNodeTestReporterSummary(log);
+  if (!scenarioEvidence?.summaryComplete || !Number.isInteger(additionalPassingTests) || additionalPassingTests < 0) {
+    return { complete: false, reporter, expected: null };
+  }
+  const statuses = Object.values(scenarioEvidence.scenarios);
+  const passingScenarios = statuses.filter((status) => status === RESULT.PASS).length;
+  const failingScenarios = statuses.filter((status) => status === RESULT.FAIL).length;
+  const inconclusiveScenarios = statuses.filter((status) => status === RESULT.INCONCLUSIVE).length;
+  const aggregateFails = failingScenarios + inconclusiveScenarios > 0;
+  const expected = {
+    tests: SCENARIO_IDS.length + 1 + additionalPassingTests,
+    pass: passingScenarios + (aggregateFails ? 0 : 1) + additionalPassingTests,
+    fail: failingScenarios + (aggregateFails ? 1 : 0),
+    skipped: inconclusiveScenarios,
+    cancelled: 0,
+    todo: 0,
+  };
+  return {
+    complete: reporter.complete && Object.entries(expected).every(([key, value]) => reporter.counts[key] === value),
+    reporter,
+    expected,
+  };
+}
+
 export function parseConcurrencyDetails(jsonl) {
   const parsed = parseJsonlEvidence(jsonl);
   const subscenarios = [];
@@ -284,13 +390,107 @@ function manifestLine(manifest) {
   return `${manifest.status} (${manifest.items.map((item) => `${item.id}=${item.status}`).join(", ")}; missing=${manifest.missing.join(",") || "none"})`;
 }
 
-export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", httpPoc = "", legacyAuth = "", stepOutcome } = {}) {
+function legacyCleanupResult(events, stepOutcome) {
+  const records = events.filter((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_cleanup");
+  if (stepOutcome === "skipped") return { status: RESULT.NOT_RUN, complete: true, record: undefined };
+  if (records.length !== 1) return { status: RESULT.INCONCLUSIVE, complete: false, record: undefined };
+  const record = records[0];
+  const controlInventory = record.control_user_inventory_after;
+  const failuresValid = record.failures === undefined || (Array.isArray(record.failures) && record.failures.length === 0);
+  const connectionsValid = record.expected_connections === undefined && record.closed_connections === undefined
+    ? true
+    : Array.isArray(record.expected_connections) && Array.isArray(record.closed_connections)
+      && record.connections_closed === true
+      && new Set(record.expected_connections).size === record.expected_connections.length
+      && new Set(record.closed_connections).size === record.closed_connections.length
+      && record.expected_connections.length === record.closed_connections.length
+      && record.expected_connections.every((identity) => record.closed_connections.includes(identity));
+  const complete = record.status === RESULT.PASS && hasExactZeroInventory(controlInventory,
+    ["auth.users", "public.tasks", "public.habits", "public.goals", "public.notes", "public.finance", "public.projects"])
+    && failuresValid && connectionsValid;
+  return { status: complete ? RESULT.PASS : record.status === RESULT.FAIL ? RESULT.FAIL : RESULT.INCONCLUSIVE, complete, record };
+}
+
+function transactionOutcome(race, side) {
+  const statement = race[`transaction_${side}_statement`];
+  const commandTag = race[`transaction_${side}_commit_command_tag`];
+  const committed = race[`transaction_${side}_committed`];
+  const sqlstate = race[`transaction_${side}_sqlstate`];
+  const endSqlstate = race[`transaction_${side}_end_sqlstate`] ?? race[`transaction_${side}_end`]?.sqlstate ?? sqlstate;
+  const statementOk = statement && typeof statement.ok === "boolean"
+    ? statement.ok
+    : sqlstate === null && commandTag === "COMMIT";
+  const statementSqlstate = statement && Object.hasOwn(statement, "sqlstate") ? statement.sqlstate : sqlstate;
+  return {
+    statementOk,
+    statementSqlstate,
+    endSqlstate,
+    commandTag,
+    committed,
+    endConsistent: ["COMMIT", "ROLLBACK"].includes(commandTag)
+      && typeof committed === "boolean"
+      && committed === (commandTag === "COMMIT"),
+  };
+}
+
+function typedLinkMatches(actual, expected) {
+  return actual && expected
+    && actual.linked_entity_type === expected.linked_entity_type
+    && actual.linked_entity_id === expected.linked_entity_id
+    && typeof actual.linked_entity_id_is_number === "boolean"
+    && actual.linked_entity_id_is_number === expected.linked_entity_id_is_number;
+}
+
+function classifyRaceRecord(race, scenario) {
+  const a = transactionOutcome(race, "a");
+  const b = transactionOutcome(race, "b");
+  const state = race.final_state;
+  const scheduleObserved = race.schedule_observation === "blocked"
+    ? (race.schedule_classification === undefined || race.schedule_classification === "observed_blocking")
+      && race.blocked_lock_state_observed !== false
+    : race.schedule_observation === "completed"
+      && race.schedule_classification === "fail_fast_rejection"
+      && ["23503", "23514", "40001", "55P03"].includes(a.statementSqlstate ?? b.statementSqlstate);
+  const exactlyOneWinner = a.endConsistent && b.endConsistent && a.committed !== b.committed;
+  const noDangling = state && (state.dangling_note_count === 0 || state.dangling_note_count === "0");
+  if (!scheduleObserved || !exactlyOneWinner || !noDangling) return { status: RESULT.INCONCLUSIVE, deadlock: false };
+
+  const target = race.target_identity ?? { linked_entity_type: "tasks", id: "delete-target", id_is_number: false };
+  const newLink = {
+    linked_entity_type: target.linked_entity_type,
+    linked_entity_id: target.id,
+    linked_entity_id_is_number: target.id_is_number,
+  };
+  const aDeleteWins = a.committed && !b.committed && a.statementOk === true && b.statementOk === false
+    && (Number(state.target_count) === 0)
+    && Number(state.note_count) === (scenario === "A2" ? 1 : 0)
+    && (scenario !== "A2" || (typedLinkMatches(state.note_state, race.original_link)
+      && race.original_link_preserved === true));
+  const aDeleteDidNotCommit = !a.committed && (a.statementOk === false || a.endSqlstate !== null)
+  const bNoteWins = b.committed && aDeleteDidNotCommit && b.statementOk === true
+    && Number(state.target_count) === 1 && Number(state.note_count) === 1
+    && typedLinkMatches(state.note_state, newLink);
+  const deadlockingSide = [a, b].find((outcome) => outcome.statementSqlstate === "40P01");
+  if (deadlockingSide && deadlockingSide.commandTag === "ROLLBACK" && deadlockingSide.statementOk === false) {
+    return { status: aDeleteWins || bNoteWins ? RESULT.FAIL : RESULT.INCONCLUSIVE, deadlock: aDeleteWins || bNoteWins };
+  }
+  if (aDeleteWins || bNoteWins) return { status: RESULT.PASS, deadlock: false };
+  return { status: RESULT.INCONCLUSIVE, deadlock: false };
+}
+
+export function classifyBaselineInvariants({ runtime = "global", concurrency = "", nativePoc = "", httpPoc = "", legacyAuth = "", stepOutcome } = {}) {
+  if (!["global", "native", "supabase"].includes(runtime)) throw new Error(`Unknown baseline runtime '${runtime}'.`);
   const concurrencyParsed = parseJsonlEvidence(concurrency);
   const nativeParsed = parseJsonlEvidence(nativePoc);
   const httpParsed = parseJsonlEvidence(httpPoc);
   const explicitLegacyParsed = parseJsonlEvidence(legacyAuth);
-  const events = [...concurrencyParsed.events, ...nativeParsed.events, ...httpParsed.events, ...explicitLegacyParsed.events];
+  const events = runtime === "native"
+    ? [...concurrencyParsed.events, ...nativeParsed.events, ...explicitLegacyParsed.events]
+    : runtime === "supabase"
+      ? [...concurrencyParsed.events, ...httpParsed.events]
+      : [...concurrencyParsed.events, ...nativeParsed.events, ...httpParsed.events, ...explicitLegacyParsed.events];
   const findings = [];
+  const notApplicable = (id, rationale) => baselineFinding(id, "NOT APPLICABLE", rationale, "Evidence belongs to another runtime's acceptance scope.", "Out of runtime scope");
   const nullEvents = events.filter((item) => [
     "baseline_null_bypass_finding",
     "baseline_null_match_simple_bypass",
@@ -318,8 +518,8 @@ export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", h
       `${nullEvents.length} NULL/reference event(s)`)
     : baselineFinding(BASELINE_FINDING_IDS[0], RESULT.INCONCLUSIVE, "Invalid Note references are rejected.", "Required NULL/reference evidence is missing."));
 
-  const rr = events.filter((item) => item.poc === "POC-03" && item.event === "race_result" && String(item.isolation).toLowerCase() === "repeatable read");
-  const rrBaselineFinding = events.some((item) => item.event === "baseline_finding" && item.id === BASELINE_FINDING_IDS[1] && item.status === RESULT.FAIL);
+  const rr = runtime === "supabase" ? [] : nativeParsed.events.filter((item) => item.poc === "POC-03" && item.event === "race_result" && String(item.isolation).toLowerCase() === "repeatable read");
+  const rrBaselineFinding = runtime !== "supabase" && nativeParsed.events.some((item) => item.event === "baseline_finding" && item.id === BASELINE_FINDING_IDS[1] && item.status === RESULT.FAIL);
   const rrCycleCommitted = rr.some((item) => item.graph_has_cycle === true
     && item.transaction_a_commit_command_tag === "COMMIT"
     && item.transaction_b_commit_command_tag === "COMMIT")
@@ -329,7 +529,7 @@ export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", h
     && typeof item.graph_has_cycle === "boolean"
     && Array.isArray(item.final_typed_graph)
     && item.graph_oracle && typeof item.graph_oracle.acyclic === "boolean");
-  findings.push(rr.length || rrBaselineFinding
+  findings.push(runtime === "supabase" ? notApplicable(BASELINE_FINDING_IDS[1], "RR cycle evidence is native PostgreSQL-only.") : rr.length || rrBaselineFinding
     ? baselineFinding(BASELINE_FINDING_IDS[1], rrCycleCommitted ? RESULT.FAIL : rrScheduleComplete ? RESULT.PASS : RESULT.INCONCLUSIVE,
       "Concurrent REPEATABLE READ graph writes cannot both commit a cycle.",
       rrCycleCommitted ? "Both transactions returned COMMIT and the final typed graph contains a cycle."
@@ -340,52 +540,44 @@ export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", h
 
   for (const id of ["A1", "A2"]) {
     const races = events.filter((item) => item.scenario === id && item.event === "race_outcomes");
-    const deadlock = races.some((item) => [item.transaction_a_sqlstate, item.transaction_b_sqlstate].includes("40P01"));
-    const completeRace = races.find((item) => {
-      const finalValid = item.final_state?.dangling_note_count === 0 || item.final_state?.dangling_note_count === "0";
-      const transactionEndsObserved = [item.transaction_a_commit_command_tag, item.transaction_a_sqlstate].some(Boolean)
-        && [item.transaction_b_commit_command_tag, item.transaction_b_sqlstate].some(Boolean);
-      const scheduleObserved = ["blocked", "completed"].includes(item.schedule_observation);
-      const exactA2OriginalLink = id !== "A2"
-        || item.original_link_preserved === true
-          && item.original_link?.linked_entity_type === "tasks"
-          && typeof item.original_link.linked_entity_id === "string"
-          && item.original_link.linked_entity_id.length > 0
-          && item.original_link.linked_entity_id_is_number === false
-          && item.final_state?.note_state?.linked_entity_type === item.original_link.linked_entity_type
-          && item.final_state?.note_state?.linked_entity_id === item.original_link.linked_entity_id
-          && item.final_state?.note_state?.linked_entity_id_is_number === item.original_link.linked_entity_id_is_number;
-      return finalValid && transactionEndsObserved && scheduleObserved && exactA2OriginalLink;
-    });
-    const status = deadlock ? RESULT.FAIL : completeRace ? RESULT.PASS : RESULT.INCONCLUSIVE;
+    const classified = races.length === 1 ? classifyRaceRecord(races[0], id) : { status: RESULT.INCONCLUSIVE, deadlock: false };
+    const status = classified.status;
     findings.push(baselineFinding(`${BASELINE_FINDING_IDS[2].replace(" A1", ` ${id}`)}`, status,
-      "No Note-write/target-delete lock-order deadlock; complete final referential state is valid, and A2 preserves the original typed linked target when its UPDATE does not commit.",
-      deadlock ? "A1/A2 reproduced SQLSTATE 40P01."
-        : completeRace ? "No 40P01 was observed; transaction ends, observed schedule, final referential state, and A2 original typed link were verified in one race record."
-          : "Race outcome, transaction-end, schedule, or postcondition evidence is incomplete.",
+      "No Note-write/target-delete lock-order deadlock; one transaction commits, the other ends consistently, and the exact typed postcondition matches the winner.",
+      classified.deadlock ? "A1/A2 reproduced SQLSTATE 40P01 with a verified transaction rollback and final state."
+        : status === RESULT.PASS ? "The observed winner committed and the independent final typed referential state matches that winner."
+          : "Race outcome, schedule, transaction-end, or winner-specific postcondition evidence is incomplete or contradictory.",
       races.length ? `${races.length} race outcome(s)` : "NOT OBSERVED"));
   }
 
-  const legacyResults = events.filter((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_result");
+  const legacyEvents = runtime === "supabase" ? [] : [...concurrencyParsed.events, ...nativeParsed.events, ...explicitLegacyParsed.events];
+  const legacyResults = legacyEvents.filter((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_result");
+  const legacyCleanups = legacyEvents.filter((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_cleanup");
   const legacy = legacyResults.length === 1 ? legacyResults[0] : undefined;
+  const legacyCleanup = legacyCleanups.length === 1 ? legacyCleanups[0] : undefined;
   const statement = legacy?.deletion?.statement;
   const commit = legacy?.deletion?.commit;
-  const legacyConfirmed = legacy?.status === "CONFIRMED"
+  const controlInventoryComplete = hasExactZeroInventory(legacyCleanup?.control_user_inventory_after,
+    ["auth.users", "public.tasks", "public.habits", "public.goals", "public.notes", "public.finance", "public.projects"]);
+  const legacyConfirmed = legacyResults.length === 1 && legacyCleanups.length === 1
+    && legacy?.status === "CONFIRMED"
     && statement?.attempted === true && statement.ok === false && statement.sqlstate === "23514"
     && legacy.rollback_command_tag === "ROLLBACK"
-    && legacy.atomicity_verified === true && legacy.other_user_unaffected === true;
-  const legacyNotReproduced = legacy?.status === "NOT_REPRODUCED"
+    && legacy.atomicity_verified === true && legacy.other_user_unaffected === true
+    && legacyCleanup.status === RESULT.PASS && controlInventoryComplete;
+  const legacyNotReproduced = legacyResults.length === 1 && legacyCleanups.length === 1
+    && legacy?.status === "NOT_REPRODUCED"
     && statement?.attempted === true && statement.ok === true && statement.command_tag === "DELETE"
     && commit?.attempted === true && commit.ok === true && commit.command_tag === "COMMIT"
-    && legacy.other_user_unaffected === true;
-  const legacyStatus = legacyConfirmed
+    && legacy.other_user_unaffected === true && legacyCleanup.status === RESULT.PASS && controlInventoryComplete;
+  const legacyStatus = runtime === "supabase" ? "NOT APPLICABLE" : legacyConfirmed
     ? RESULT.FAIL
     : legacyNotReproduced
       ? RESULT.PASS
-      : legacyResults.length
+      : legacyResults.length || legacyCleanups.length
         ? RESULT.INCONCLUSIVE
         : (!stepOutcome || stepOutcome === "skipped" ? RESULT.NOT_RUN : RESULT.INCONCLUSIVE);
-  findings.push(baselineFinding("CF-04", legacyStatus,
+  findings.push(runtime === "supabase" ? notApplicable("CF-04", "Legacy Auth deletion runs only in the native PostgreSQL scratch runtime.") : baselineFinding("CF-04", legacyStatus,
     "Legacy Auth deletion either completes or reports its failure with atomic data preservation and an unaffected second user.",
       legacyConfirmed
       ? "Auth deletion reproduced SQLSTATE 23514; rollback preserved the legacy account and Task fixture, and a second user was unaffected."
@@ -394,7 +586,7 @@ export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", h
         : "Legacy Auth deletion evidence is incomplete or inconclusive.",
     legacy ? `status=${legacy.status}; statement_sqlstate=${statement?.sqlstate ?? "none"}; commit_sqlstate=${commit?.sqlstate ?? "none"}; statement_command_tag=${statement?.command_tag ?? "none"}; commit_command_tag=${commit?.command_tag ?? "none"}; atomicity=${legacy.atomicity_verified}; other_user_unaffected=${legacy.other_user_unaffected}` : "NOT OBSERVED"));
 
-  const statuses = findings.map((item) => item.status);
+  const statuses = findings.filter((item) => item.status !== "NOT APPLICABLE").map((item) => item.status);
   const status = statuses.includes(RESULT.FAIL)
     ? RESULT.FAIL
     : statuses.every((item) => item === RESULT.PASS)
@@ -407,17 +599,41 @@ export function classifyBaselineInvariants({ concurrency = "", nativePoc = "", h
 
 export function classifyPrototypeCorrectness(pocEvidence, stepOutcome, suite) {
   const parsed = parseJsonlEvidence(pocEvidence);
-  const assertions = parsed.events.filter((item) => item.event === "assertion" && [RESULT.PASS, RESULT.FAIL].includes(item.status));
+  const assertionEvents = parsed.events.filter((item) => item.event === "assertion");
+  const verdicts = assertionEvents.map((item) => {
+    const canonical = item.assertion_status;
+    const legacy = item.status === RESULT.PASS || item.status === RESULT.FAIL ? item.status : undefined;
+    return {
+      id: item.assertion_id ?? item.label,
+      verdict: canonical ?? legacy,
+      conflict: canonical !== undefined && legacy !== undefined && canonical !== legacy,
+    };
+  });
+  const verdictsKnown = verdicts.every((item) => [RESULT.PASS, RESULT.FAIL].includes(item.verdict) && typeof item.id === "string" && item.id.length > 0);
+  const uniqueIdentities = verdicts.every((item) => item.id)
+    && new Set(verdicts.map((item) => item.id)).size === verdicts.length;
+  const conflictingVerdicts = verdicts.some((item) => item.conflict);
+  const assertions = verdicts.filter((item) => [RESULT.PASS, RESULT.FAIL].includes(item.verdict));
+  const failed = assertions.filter((item) => item.verdict === RESULT.FAIL);
   const terminal = parseSuiteTerminalSummary(pocEvidence, suite);
   const summary = terminal.summary;
-  const failed = assertions.filter((item) => item.status === RESULT.FAIL);
   const summaryStatus = summary?.candidate_prototype_status ?? summary?.candidate_status ?? summary?.status;
-  if (failed.length || summaryStatus === RESULT.FAIL) return { status: RESULT.FAIL, assertions: assertions.length, failures: failed.length };
-  if (!stepOutcome || stepOutcome === "skipped") return { status: RESULT.NOT_RUN, assertions: assertions.length, failures: 0 };
-  if (!parsed.complete || !assertions.length || !terminal.complete || summaryStatus !== RESULT.PASS) {
-    return { status: RESULT.INCONCLUSIVE, assertions: assertions.length, failures: 0 };
+  const summaryCount = Number(summary?.assertion_count ?? summary?.assertions
+    ?? (summary?.pass_count !== undefined && summary?.fail_count !== undefined
+      ? Number(summary.pass_count) + Number(summary.fail_count)
+      : Number.NaN));
+  const summaryFailCount = Number(summary?.assertion_fail_count ?? summary?.fail_count);
+  const summaryPassCount = Number(summary?.assertion_pass_count ?? summary?.pass_count ?? summaryCount - summaryFailCount);
+  const summaryMatches = Number.isInteger(summaryCount) && summaryCount === assertionEvents.length
+    && Number.isInteger(summaryFailCount) && summaryFailCount === failed.length
+    && Number.isInteger(summaryPassCount) && summaryPassCount === assertions.length - failed.length;
+  const malformedVerdict = !verdictsKnown || !uniqueIdentities || conflictingVerdicts;
+  if (failed.length || summaryStatus === RESULT.FAIL) return { status: RESULT.FAIL, assertions: assertionEvents.length, failures: failed.length, summaryMatches, malformedVerdict };
+  if (!stepOutcome || stepOutcome === "skipped") return { status: RESULT.NOT_RUN, assertions: assertionEvents.length, failures: 0, summaryMatches, malformedVerdict };
+  if (!parsed.complete || !assertionEvents.length || !terminal.complete || summaryStatus !== RESULT.PASS || !summaryMatches || malformedVerdict) {
+    return { status: RESULT.INCONCLUSIVE, assertions: assertionEvents.length, failures: 0, summaryMatches, malformedVerdict };
   }
-  return { status: RESULT.PASS, assertions: assertions.length, failures: 0 };
+  return { status: RESULT.PASS, assertions: assertionEvents.length, failures: 0, summaryMatches: true, malformedVerdict: false };
 }
 
 export function classifyHarnessExecution({ runtimeOutcome, runtimeExitCode, summaryComplete, evidenceComplete, cleanupStatuses = [], verifiedExpectedFailure = false } = {}) {
@@ -431,43 +647,61 @@ export function classifyHarnessExecution({ runtimeOutcome, runtimeExitCode, summ
   return runtimeOutcome === "success" ? RESULT.PASS : RESULT.INCONCLUSIVE;
 }
 
-export function verifiedConcurrencyBaselineExit({ evidence = "", log = "", exitCode, runtimeOutcome } = {}) {
-  if (Number(exitCode) !== 1 || runtimeOutcome !== "failure" || !/# fail 3\b/.test(log)) return false;
+export function verifiedConcurrencyBaselineExit({ evidence = "", log = "", exitCode, runtimeOutcome, additionalExpectedTests = 0 } = {}) {
+  if (Number(exitCode) !== 1 || runtimeOutcome !== "failure" || !Number.isInteger(additionalExpectedTests) || additionalExpectedTests < 0) return false;
   const parsed = parseJsonlEvidence(evidence);
   const scenario = parseScenarioEvidence(evidence, runtimeOutcome);
-  if (!parsed.complete || !scenario.summaryComplete || scenario.scenarios.A1 !== RESULT.FAIL || scenario.scenarios.A2 !== RESULT.FAIL) return false;
+  if (!parsed.complete || !scenario.summaryComplete) return false;
+  const failedRaceIds = ["A1", "A2"].filter((id) => scenario.scenarios[id] === RESULT.FAIL);
+  if (!failedRaceIds.length || ["A1", "A2"].some((id) => ![RESULT.PASS, RESULT.FAIL].includes(scenario.scenarios[id]))) return false;
   if (Object.entries(scenario.scenarios).some(([id, status]) => !["A1", "A2"].includes(id) && status !== RESULT.PASS)) return false;
-  return ["A1", "A2"].every((id) => {
+  const raceEvidenceValid = ["A1", "A2"].every((id) => {
     const races = parsed.events.filter((item) => item.scenario === id && item.event === "race_outcomes");
-    return races.length === 1 && [races[0].transaction_a_sqlstate, races[0].transaction_b_sqlstate].includes("40P01");
+    return races.length === 1 && classifyRaceRecord(races[0], id).status === scenario.scenarios[id]
+      && (scenario.scenarios[id] !== RESULT.FAIL || classifyRaceRecord(races[0], id).deadlock);
   });
+  if (!raceEvidenceValid) return false;
+  const reporter = verifyScenarioReporterAgreement(log, scenario, additionalExpectedTests);
+  return reporter.complete && reporter.expected.fail === failedRaceIds.length + 1;
 }
 
 export function verifiedPrototypeBaselineExit(pocEvidence, suite, exitCode, runtimeOutcome) {
   if (Number(exitCode) !== 1 || runtimeOutcome !== "failure") return false;
   const { summary, complete } = parseSuiteTerminalSummary(pocEvidence, suite);
+  const parsed = parseJsonlEvidence(pocEvidence);
   if (!complete || summary.baseline_invariant_status !== RESULT.FAIL
     || summary.candidate_prototype_status !== RESULT.PASS
     || summary.harness_execution_status !== RESULT.PASS
     || (summary.overall_status ?? summary.status) !== RESULT.FAIL
     || summary.runtime_complete !== true
     || (summary.cleanup_status !== RESULT.PASS && summary.scratch_cleanup_status !== RESULT.PASS)) return false;
-  return Array.isArray(summary.baseline_findings)
-    && summary.baseline_findings.some((item) => item.status === RESULT.FAIL);
+  const baselineFindings = [
+    ...(Array.isArray(summary.baseline_findings) ? summary.baseline_findings : []),
+    ...parsed.events.filter((item) => item.event === "baseline_finding"),
+  ];
+  return parsed.complete && baselineFindings.some((item) => typeof item.id === "string"
+    && item.id.length > 0 && item.status === RESULT.FAIL
+    && (typeof item.actual === "string" || Number(item.accepted_invalid_count) > 0));
 }
 
-export function verifiedLocalBaselineExit({ log = "", concurrencyEvidence = "", httpPoc = "", testExitCode, httpPocOutcome, httpPocExitCode, tests } = {}) {
+export function verifiedLocalBaselineExit({ log = "", concurrencyEvidence = "", httpPoc = "", testExitCode, httpPocOutcome, httpPocExitCode, tests, suiteExitCodes } = {}) {
   if (Number(testExitCode) !== 1 || tests !== "failure" || Number(httpPocExitCode) !== 1 || httpPocOutcome !== "failure") return false;
-  const exit = parseLocalSuiteExitCodes(log, testExitCode);
+  const exit = suiteExitCodes ?? parseLocalSuiteExitCodes(log, testExitCode);
   if (!exit.complete || !exit.consistent) return false;
   const pocExitRecords = String(log).match(/^POSTGREST POC EXIT CODE: (-?\d+)$/gm) ?? [];
   if (pocExitRecords.length !== 1 || Number(pocExitRecords[0].split(":")[1].trim()) !== Number(httpPocExitCode)) return false;
   const codes = exit.codes;
+  const pgTap = parsePgTapEvidence(log, tests, codes.pgTap);
+  const http = parseHttpEvidence(log, tests, codes.postgrestRlsHttp);
+  const auth = parseAuthFixtureEvidence(log, tests);
   return codes.pgTap === 0
     && codes.authAndConcurrency === 1
     && codes.postgrestRlsHttp === 0
     && codes.architecturePoc === Number(httpPocExitCode)
-    && verifiedConcurrencyBaselineExit({ evidence: concurrencyEvidence, log, exitCode: codes.authAndConcurrency, runtimeOutcome: "failure" })
+    && pgTap.result === RESULT.PASS
+    && http.result === RESULT.PASS
+    && auth.status === RESULT.PASS
+    && verifiedConcurrencyBaselineExit({ evidence: concurrencyEvidence, log, exitCode: codes.authAndConcurrency, runtimeOutcome: "failure", additionalExpectedTests: 1 })
     && verifiedPrototypeBaselineExit(httpPoc, "architecture-poc-postgrest", codes.architecturePoc, "failure");
 }
 
@@ -487,12 +721,13 @@ export function evaluateRequiredEvidenceManifest(runtime, results = {}) {
   return { runtime, status: items.every((item) => item.status === RESULT.PASS) && missing.length === 0 ? RESULT.PASS : RESULT.FAIL, items, missing };
 }
 
-export function classifyGlobalDatabaseQualityGate({ manifests = {}, runtimeGates = {}, baseline, prototype, harness, runtimeExitCodes = [] } = {}) {
+export function classifyGlobalDatabaseQualityGate({ manifests = {}, runtimeGates = {}, jobConclusions = {} } = {}) {
   const native = manifests.native;
   const supabase = manifests.supabase;
   if (!native || !supabase || native.status !== RESULT.PASS || supabase.status !== RESULT.PASS) return RESULT.FAIL;
   if (runtimeGates.native !== RESULT.PASS || runtimeGates.supabase !== RESULT.PASS) return RESULT.FAIL;
-  return classifyDatabaseQualityGate({ baseline, prototype, harness, runtimeExitCodes, requiredEvidenceComplete: true });
+  if (jobConclusions.native !== "success" || jobConclusions.supabase !== "success") return RESULT.FAIL;
+  return RESULT.PASS;
 }
 
 function scenarioHarnessStatus(scenarios) {
@@ -534,9 +769,35 @@ export function verifyContextCleanupMapping(events, requiredScenarios = SCENARIO
     const contextCleanups = cleanupsById.get(contextId) ?? [];
     if (contextCleanups.length === 0) errors.push(`context ${contextId} has no cleanup`);
     if (contextCleanups.length > 1) errors.push(`context ${contextId} has ${contextCleanups.length} cleanups`);
-    if (contextCleanups.some((item) => item.scenario !== contextOpenings[0]?.scenario)) errors.push(`context ${contextId} cleanup scenario does not match its opening`);
-    if (contextCleanups.some((item) => item.status !== RESULT.PASS || item.inventory_verified !== true || item.connections_closed !== true)) {
-      errors.push(`context ${contextId} cleanup did not verify inventory and connection closure`);
+    const opening = contextOpenings[0];
+    for (const item of contextCleanups) {
+      if (item.scenario !== opening?.scenario) errors.push(`context ${contextId} cleanup scenario does not match its opening`);
+      if (opening?.subcase !== undefined && item.subcase !== opening.subcase) errors.push(`context ${contextId} cleanup subcase does not match its opening`);
+      if (opening?.execution_id !== undefined && item.execution_id !== opening.execution_id) errors.push(`context ${contextId} cleanup execution identity does not match its opening`);
+      if (item.status !== RESULT.PASS || item.inventory_verified !== true || item.inventory_clear !== true || item.connections_closed !== true) {
+        errors.push(`context ${contextId} cleanup did not verify a clear inventory and connection closure`);
+      }
+      if (!hasExactZeroInventory(item.remaining_fixture_rows, FIXTURE_INVENTORY_KEYS)) {
+        errors.push(`context ${contextId} cleanup inventory is incomplete or nonzero`);
+      }
+      if (!Array.isArray(item.failures) || item.failures.length !== 0) errors.push(`context ${contextId} cleanup failures are missing or nonempty`);
+      const expectedConnections = opening?.expected_connections;
+      const cleanupExpectedConnections = item.expected_connections;
+      const closedConnections = item.closed_connections;
+      const uniqueExpected = Array.isArray(expectedConnections) && expectedConnections.length > 0
+        && expectedConnections.every((connection) => typeof connection === "string" && connection.length > 0)
+        && new Set(expectedConnections).size === expectedConnections.length;
+      const uniqueClosed = Array.isArray(closedConnections)
+        && closedConnections.every((connection) => typeof connection === "string" && connection.length > 0)
+        && new Set(closedConnections).size === closedConnections.length;
+      const cleanupExpectedMatches = Array.isArray(cleanupExpectedConnections)
+        && new Set(cleanupExpectedConnections).size === cleanupExpectedConnections.length
+        && expectedConnections?.length === cleanupExpectedConnections.length
+        && expectedConnections.every((connection) => cleanupExpectedConnections.includes(connection));
+      const exactConnectionSet = uniqueExpected && uniqueClosed && cleanupExpectedMatches
+        && expectedConnections.length === closedConnections.length
+        && expectedConnections.every((connection) => closedConnections.includes(connection));
+      if (!exactConnectionSet) errors.push(`context ${contextId} expected and closed connection identities do not match exactly`);
     }
   }
   for (const contextId of cleanupsById.keys()) {
@@ -580,13 +841,17 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
   const details = parseConcurrencyDetails(runtime?.evidence ?? "");
   const pocEvidence = runtime?.pocEvidence ?? "";
   const runtimeEvents = parseJsonlEvidence(runtime?.evidence ?? "").events;
-  const legacyResult = runtimeEvents.some((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_result");
-  const legacyCleanup = runtimeEvents.findLast((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_cleanup");
-  const legacyAuthEvidenceComplete = stepOutcome === "skipped" || (legacyResult && legacyCleanup?.status === RESULT.PASS);
+  const legacyResults = runtimeEvents.filter((item) => item.scenario === "LEGACY_AUTH_DELETE" && item.event === "legacy_auth_delete_result");
+  const legacyCleanup = legacyCleanupResult(runtimeEvents, stepOutcome);
+  const legacyAuthEvidenceComplete = stepOutcome === "skipped" || (legacyResults.length === 1 && legacyCleanup.complete);
   const scenarioCleanups = runtimeEvents.filter((item) => SCENARIO_IDS.includes(item.scenario) && item.event === "cleanup_complete");
+  const cleanupMapping = stepOutcome === "skipped" ? null : verifyContextCleanupMapping(runtimeEvents);
   const scenarioCleanupComplete = scenarioCleanupEvidenceComplete(runtimeEvents, stepOutcome);
   const scenarioExecution = scenarioHarnessStatus(scenarios);
-  const baseline = classifyBaselineInvariants({ concurrency: runtime?.evidence ?? "", nativePoc: pocEvidence, stepOutcome });
+  const reporterAgreement = stepOutcome === "skipped"
+    ? { complete: true, reporter: { format: "not-run" } }
+    : verifyScenarioReporterAgreement(log, scenarios);
+  const baseline = classifyBaselineInvariants({ runtime: "native", concurrency: runtime?.evidence ?? "", nativePoc: pocEvidence, stepOutcome });
   const prototype = classifyPrototypeCorrectness(pocEvidence, architecturePocOutcome, "architecture-poc-native");
   const prototypeHarness = prototypeHarnessStatus(pocEvidence, architecturePocOutcome, "architecture-poc-native");
   const architectureExitVerified = stepOutcome === "skipped" || architecturePocOutcome === "skipped"
@@ -600,6 +865,7 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
       : RESULT.INCONCLUSIVE;
   const evidenceComplete = details.complete && scenarios.summaryComplete && legacyAuthEvidenceComplete && scenarioCleanupComplete
     && scenarios.subscenarioComplete
+    && reporterAgreement.complete
     && scenarioExecution !== RESULT.INCONCLUSIVE
     && (architecturePocOutcome === "skipped" || prototypeHarness === RESULT.PASS || prototypeHarness === RESULT.FAIL);
   const harness = classifyHarnessExecution({
@@ -611,7 +877,7 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
     cleanupStatuses: [
       cleanupStatus,
       stepResult(failureInjection),
-      legacyCleanup?.status ?? (stepOutcome === "skipped" ? RESULT.NOT_RUN : RESULT.INCONCLUSIVE),
+      legacyCleanup.status,
       ...(stepOutcome === "skipped" ? [] : scenarioCleanups.map((item) => item.status)),
       scenarioExecution === RESULT.FAIL ? RESULT.FAIL : RESULT.PASS,
       prototypeHarness,
@@ -638,7 +904,10 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
     `- Native migration inventory observed: ${runtime?.migrations ?? "NOT OBSERVED"}`,
     `- Native fresh/legacy/concurrency step outcome: ${stepResult(stepOutcome)}`,
     `- Native PostgreSQL SQL assertions reported by runtime: ${assertions} (${sqlResult})`,
+    `- Native Node test reporter: ${reporterAgreement.reporter.format} (${reporterAgreement.complete ? "PASS" : "INCONCLUSIVE"})`,
+    `- Native candidate POC assertion evidence: ${prototype.assertions} assertions, ${prototype.failures} failed (${prototype.status})`,
     `- Native runtime required-evidence manifest: ${manifestLine(nativeManifest)}`,
+    `- Concurrency fixture cleanup contexts: ${cleanupMapping ? `${cleanupMapping.opened}/${cleanupMapping.cleanups} ${scenarioCleanupComplete ? "PASS" : "FAIL"}` : "NOT RUN"}`,
     ...Object.entries(scenarios.scenarios).map(([id, result]) => `- ${id}: ${result}`),
     ...details.subscenarios.map((line) => `- ${line}`),
     `- Observed SQLSTATEs: ${details.sqlstates.length ? details.sqlstates.join("; ") : (stepOutcome === "skipped" ? "NOT RUN" : "NOT OBSERVED")}`,
@@ -654,10 +923,10 @@ export function nativeEvidence({ commit, runtime, stepOutcome, failureInjection,
 }
 
 export function localEvidence({ commit, runtime, config, start, migrations, tests, stop, testExitCode, httpPoc = "", httpPocOutcome, httpPocExitCode } = {}) {
-  const pgTap = parsePgTapEvidence(runtime?.log ?? "", tests);
-  const http = parseHttpEvidence(runtime?.log ?? "", tests);
-  const auth = parseAuthFixtureEvidence(runtime?.log ?? "", tests);
   const suiteExitCodes = parseLocalSuiteExitCodes(runtime?.log ?? "", testExitCode);
+  const pgTap = parsePgTapEvidence(runtime?.log ?? "", tests, suiteExitCodes.codes?.pgTap);
+  const http = parseHttpEvidence(runtime?.log ?? "", tests, suiteExitCodes.codes?.postgrestRlsHttp);
+  const auth = parseAuthFixtureEvidence(runtime?.log ?? "", tests);
   const scenarios = parseScenarioEvidence(runtime?.evidence ?? "", tests);
   const details = parseConcurrencyDetails(runtime?.evidence ?? "");
   const httpDetail = http.coverage.length
@@ -665,7 +934,7 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     : http.result === RESULT.NOT_RUN
       ? RESULT.NOT_RUN
       : "INCONCLUSIVE (coverage summary not emitted by runtime)";
-  const baseline = classifyBaselineInvariants({ concurrency: runtime?.evidence ?? "", httpPoc, stepOutcome: tests });
+  const baseline = classifyBaselineInvariants({ runtime: "supabase", concurrency: runtime?.evidence ?? "", httpPoc, stepOutcome: tests });
   const prototype = classifyPrototypeCorrectness(httpPoc, httpPocOutcome, "architecture-poc-postgrest");
   const prototypeHarness = prototypeHarnessStatus(httpPoc, httpPocOutcome, "architecture-poc-postgrest");
   const prototypeExitVerified = tests === "skipped" || httpPocOutcome === "skipped"
@@ -673,9 +942,15 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     || verifiedPrototypeBaselineExit(httpPoc, "architecture-poc-postgrest", httpPocExitCode, httpPocOutcome);
   const runtimeEvents = parseJsonlEvidence(runtime?.evidence ?? "").events;
   const scenarioCleanups = runtimeEvents.filter((item) => SCENARIO_IDS.includes(item.scenario) && item.event === "cleanup_complete");
+  const cleanupMapping = tests === "skipped" ? null : verifyContextCleanupMapping(runtimeEvents);
   const scenarioCleanupComplete = scenarioCleanupEvidenceComplete(runtimeEvents, tests);
   const scenarioExecution = scenarioHarnessStatus(scenarios);
-  const cleanup = http.cleanup.startsWith("PASS") ? RESULT.PASS : http.cleanup === "NOT OBSERVED" ? RESULT.INCONCLUSIVE : RESULT.FAIL;
+  const reporterAgreement = tests === "skipped"
+    ? { complete: true, reporter: { format: "not-run" } }
+    : verifyScenarioReporterAgreement(runtime?.log ?? "", scenarios, auth.status === RESULT.PASS ? 1 : 0);
+  const cleanup = http.cleanupComplete && http.fixtureInventoryComplete ? RESULT.PASS
+    : http.cleanup === "NOT OBSERVED" ? RESULT.INCONCLUSIVE : RESULT.FAIL;
+  const prerequisitesComplete = [config, start, migrations].every((outcome) => stepResult(outcome) === RESULT.PASS);
   const evidenceComplete = details.complete && scenarios.summaryComplete && scenarioCleanupComplete
     && scenarios.subscenarioComplete
     && pgTap.result === RESULT.PASS
@@ -683,6 +958,8 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     && auth.complete
     && suiteExitCodes.complete
     && suiteExitCodes.consistent
+    && prerequisitesComplete
+    && reporterAgreement.complete
     && scenarioExecution !== RESULT.INCONCLUSIVE
     && (httpPocOutcome === "skipped" || prototypeHarness === RESULT.PASS || prototypeHarness === RESULT.FAIL);
   const harness = classifyHarnessExecution({
@@ -698,6 +975,7 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
       httpPocOutcome,
       httpPocExitCode,
       tests,
+      suiteExitCodes,
     }),
     cleanupStatuses: [
       cleanup,
@@ -737,12 +1015,18 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     `- Fresh stack startup: ${stepResult(start)}`,
     `- Local reset and migration history verification: ${stepResult(migrations)}`,
     `- Real pgTAP assertions observed: ${pgTap.assertions} (${pgTap.result}; ${pgTap.passed} passed, ${pgTap.failed} failed)`,
+    `- pgTAP evidence level: ${pgTap.evidenceLevel}`,
     `- PostgREST/Auth/JWT/RLS HTTP assertions observed: ${http.assertions} (${http.result}; statuses ${http.statuses})`,
+    `- PostgREST/RLS HTTP suite exit code: ${http.suiteExitCode ?? "NOT OBSERVED"}`,
     `- HTTP isolation/new-table coverage: ${httpDetail}`,
     `- HTTP fixture cleanup: ${http.cleanup}`,
+    `- HTTP fixture inventory: ${http.fixtureInventoryComplete ? "PASS" : "FAIL or INCONCLUSIVE"}`,
     `- Local Auth fixture cleanup inventory: ${auth.status}`,
+    `- PostgREST candidate POC assertion evidence: ${prototype.assertions} assertions, ${prototype.failures} failed (${prototype.status})`,
     `- Local individual suite exit code inventory: ${suiteExitCodes.complete && suiteExitCodes.consistent ? RESULT.PASS : RESULT.INCONCLUSIVE}`,
+    `- Local Node test reporter: ${reporterAgreement.reporter.format} (${reporterAgreement.complete ? "PASS" : "INCONCLUSIVE"})`,
     `- Supabase runtime required-evidence manifest: ${manifestLine(supabaseManifest)}`,
+    `- Concurrency fixture cleanup contexts: ${cleanupMapping ? `${cleanupMapping.opened}/${cleanupMapping.cleanups} ${scenarioCleanupComplete ? "PASS" : "FAIL"}` : "NOT RUN"}`,
     `- Combined Auth/concurrency/HTTP runtime step outcome: ${stepResult(tests)} (exit ${testExitCode ?? "NOT OBSERVED"})`,
     `- PostgREST prototype outcome: ${stepResult(httpPocOutcome)} (exit ${httpPocExitCode ?? "NOT OBSERVED"})`,
     ...Object.entries(scenarios.scenarios).map(([id, result]) => `- ${id}: ${result}`),
@@ -750,7 +1034,7 @@ export function localEvidence({ commit, runtime, config, start, migrations, test
     `- Observed SQLSTATEs: ${details.sqlstates.length ? details.sqlstates.join("; ") : (tests === "skipped" ? "NOT RUN" : "NOT OBSERVED")}`,
     `- Transaction command tags: ${details.transactions.length ? details.transactions.join("; ") : "NOT OBSERVED"}`,
     `- A1/A2 classification: ${scenarios.classification}`,
-    `- Legacy Auth deletion regression: ${baseline.findings.find((item) => item.id.startsWith("CF-04"))?.status ?? RESULT.INCONCLUSIVE} (native legacy scratch runtime required)`,
+    `- Legacy Auth deletion regression: ${baseline.findings.find((item) => item.id.startsWith("CF-04"))?.status ?? RESULT.INCONCLUSIVE}`,
     `- Local stack shutdown: ${stepResult(stop)}`,
     ...qualityGateLines({ baseline, prototype, harness, databaseGate, runtimeExitCodes: [testExitCode, httpPocExitCode] }),
     "",

@@ -29,7 +29,15 @@ function evidence(event, detail = {}) {
 function check(label, condition, detail = {}) {
   const status = condition ? "PASS" : "FAIL";
   assertions += 1;
-  evidence("assertion", { status, assertion_status: status, label, ...detail });
+  const { status: responseStatus, ...attributes } = detail;
+  evidence("assertion", {
+    ...attributes,
+    assertion_id: label,
+    label,
+    ...(responseStatus === undefined ? {} : { response_status: responseStatus }),
+    status,
+    assertion_status: status,
+  });
   if (!condition) failures.push(label);
   return condition;
 }
@@ -518,8 +526,12 @@ async function main() {
     harness_execution_status: harnessStatus,
     database_quality_gate: databaseGate,
     assertions,
+    assertion_count: assertions,
+    assertion_pass_count: assertions - failures.length,
+    assertion_fail_count: failures.length,
     fail_count: failures.length,
     failures,
+    baseline_findings: baselineFindings,
     cleanup_status: cleanupStatus,
     runtime_complete: runtimeComplete,
   });

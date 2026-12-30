@@ -55,8 +55,11 @@ async function main() {
   let controlCreated = false;
   let resultEmitted = false;
   let cleanupStatus = "NOT RUN";
+  let controlInventoryAfterCleanup;
   let primaryFailure;
   const cleanupFailures = [];
+  const expectedConnections = ["ppd-r24-legacy-auth-observer", "ppd-r24-legacy-auth-deleter"];
+  const closedConnections = [];
 
   try {
     await observer.connect();
@@ -157,10 +160,9 @@ async function main() {
     resultEmitted = true;
 
     await observer.query("delete from auth.users where id=$1::uuid", [controlUser]);
-    const controlAfterCleanup = await inventory(observer, controlUser);
-    const controlClean = Object.values(controlAfterCleanup).every((count) => count === 0);
+    controlInventoryAfterCleanup = await inventory(observer, controlUser);
+    const controlClean = Object.values(controlInventoryAfterCleanup).every((count) => count === 0);
     cleanupStatus = controlClean ? "PASS" : "FAIL";
-    await emit({ event: "legacy_auth_delete_cleanup", status: cleanupStatus, control_user_inventory_after: controlAfterCleanup });
     assert.equal(controlClean, true, "Generated control user or collection rows remain after cleanup.");
     assert.notEqual(status, "INCONCLUSIVE", "Legacy Auth deletion fixture produced an inconclusive result.");
   } catch (error) {
@@ -175,22 +177,36 @@ async function main() {
         await observer.query("delete from auth.users where id=$1::uuid", [controlUser]);
         const remaining = await inventory(observer, controlUser);
         if (Object.values(remaining).some((count) => count !== 0)) throw new Error("Control fixture remained after cleanup attempt.");
+        controlInventoryAfterCleanup = remaining;
         cleanupStatus = "PASS";
-        await emit({ event: "legacy_auth_delete_cleanup", status: cleanupStatus, control_user_inventory_after: remaining, recovered_after_error: Boolean(primaryFailure) });
       } catch (error) {
         cleanupStatus = "FAIL";
         cleanupFailures.push(error);
-        await emit({ event: "legacy_auth_delete_cleanup", status: "FAIL", message: error.message }).catch(() => {});
       }
     }
     if (deleterConnected) {
-      try { await deleter.end(); } catch (error) { cleanupFailures.push(error); }
+      try { await deleter.end(); closedConnections.push("ppd-r24-legacy-auth-deleter"); } catch (error) { cleanupFailures.push(error); }
     }
     if (observerConnected) {
-      try { await observer.end(); } catch (error) { cleanupFailures.push(error); }
+      try { await observer.end(); closedConnections.push("ppd-r24-legacy-auth-observer"); } catch (error) { cleanupFailures.push(error); }
     }
+    const inventoryClear = controlInventoryAfterCleanup
+      && Object.values(controlInventoryAfterCleanup).every((count) => Number(count) === 0);
+    const connectionsClosed = expectedConnections.length === closedConnections.length
+      && expectedConnections.every((identity) => closedConnections.includes(identity));
+    cleanupStatus = inventoryClear && connectionsClosed && cleanupFailures.length === 0 ? "PASS" : "FAIL";
+    await emit({
+      event: "legacy_auth_delete_cleanup",
+      status: cleanupStatus,
+      control_user_inventory_after: controlInventoryAfterCleanup ?? null,
+      expected_connections: expectedConnections,
+      closed_connections: closedConnections,
+      connections_closed: connectionsClosed,
+      failures: cleanupFailures.map((error) => error.message),
+      recovered_after_error: Boolean(primaryFailure),
+    }).catch((error) => cleanupFailures.push(error));
     if (cleanupFailures.length) {
-      await emit({ event: "legacy_auth_delete_cleanup", status: "FAIL", failures: cleanupFailures.map((error) => error.message) }).catch(() => {});
+      cleanupStatus = "FAIL";
     }
   }
   if (primaryFailure && cleanupFailures.length) throw new AggregateError([primaryFailure, ...cleanupFailures], "Legacy Auth deletion regression and control cleanup failed.");

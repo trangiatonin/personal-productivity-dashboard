@@ -664,7 +664,7 @@ async function main() {
     const statusSummary = [...counts.entries()].sort((a, b) => a[0] - b[0]).map(([status, count]) => `${status}=${count}`).join(" ");
     console.log(`HTTP ASSERTIONS: ${httpAssertions}`);
     console.log(`HTTP STATUS CODES: ${statusSummary || "none"}`);
-    console.log(`AUTH FIXTURE INVENTORY AFTER: marker=${users.runMarker} marker_users=${markerUsersAfter.length} rows=${JSON.stringify(collectionRowsAfter)}`);
+    console.log(`HTTP FIXTURE INVENTORY AFTER: ${JSON.stringify({ suite: "postgrest-rls-http", marker: users.runMarker, marker_users: markerUsersAfter.length, rows: collectionRowsAfter })}`);
     console.log(`CLEANUP: created_auth_users=${users.users.length} deleted_auth_users=${userCleanup.deleted.length} remaining_auth_users=${userCleanup.remaining.length} failed_auth_user_deletions=${userCleanup.failures.length} fixture_table=${fixtureTableCreated ? (fixtureTableDropped ? "dropped" : "not-dropped") : "not-created"}`);
     console.log(`HTTP INTEGRATION RESULT: ${executionError || cleanupErrors.length ? "FAIL" : "PASS"}`);
   }

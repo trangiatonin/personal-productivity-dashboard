@@ -432,14 +432,30 @@ jobs:
         env:
           NATIVE_GATE: ${{ needs.postgres-native.outputs.database_gate }}
           NATIVE_MANIFEST: ${{ needs.postgres-native.outputs.manifest_status }}
+          NATIVE_JOB_RESULT: ${{ needs.postgres-native.result }}
           SUPABASE_GATE: ${{ needs.supabase-local.outputs.database_gate }}
           SUPABASE_MANIFEST: ${{ needs.supabase-local.outputs.manifest_status }}
+          SUPABASE_JOB_RESULT: ${{ needs.supabase-local.result }}
         run: |
           set -euo pipefail
-          printf 'Native database gate: %s; required evidence manifest: %s\n' "${NATIVE_GATE:-NOT OBSERVED}" "${NATIVE_MANIFEST:-NOT OBSERVED}"
-          printf 'Supabase database gate: %s; required evidence manifest: %s\n' "${SUPABASE_GATE:-NOT OBSERVED}" "${SUPABASE_MANIFEST:-NOT OBSERVED}"
-          if [[ "$NATIVE_GATE" != 'PASS' || "$NATIVE_MANIFEST" != 'PASS' || "$SUPABASE_GATE" != 'PASS' || "$SUPABASE_MANIFEST" != 'PASS' ]]; then
-            echo 'Global Database Quality Gate is FAIL: one or more required runtime evidence items are missing or not PASS.' >&2
-            exit 1
-          fi
-          echo 'Global Database Quality Gate is PASS: native and Supabase runtime evidence manifests passed.'
+          node --input-type=module <<'NODE'
+          import { classifyGlobalDatabaseQualityGate } from './supabase/tests/evidence.mjs';
+          const gate = classifyGlobalDatabaseQualityGate({
+            manifests: {
+              native: { status: process.env.NATIVE_MANIFEST || 'NOT OBSERVED' },
+              supabase: { status: process.env.SUPABASE_MANIFEST || 'NOT OBSERVED' },
+            },
+            runtimeGates: {
+              native: process.env.NATIVE_GATE || 'NOT OBSERVED',
+              supabase: process.env.SUPABASE_GATE || 'NOT OBSERVED',
+            },
+            jobConclusions: {
+              native: process.env.NATIVE_JOB_RESULT || 'NOT OBSERVED',
+              supabase: process.env.SUPABASE_JOB_RESULT || 'NOT OBSERVED',
+            },
+          });
+          console.log(`Global Database Quality Gate: ${gate}`);
+          console.log(`Native runtime job conclusion: ${process.env.NATIVE_JOB_RESULT || 'NOT OBSERVED'}`);
+          console.log(`Supabase runtime job conclusion: ${process.env.SUPABASE_JOB_RESULT || 'NOT OBSERVED'}`);
+          if (gate !== 'PASS') process.exitCode = 1;
+          NODE

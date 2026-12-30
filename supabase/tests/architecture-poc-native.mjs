@@ -28,7 +28,15 @@ function evidence(poc, event, details = {}) {
 
 function check(poc, label, condition, details = {}) {
   const status = condition ? "PASS" : "FAIL";
-  evidence(poc, "assertion", { status, label, ...details });
+  const { status: responseStatus, ...attributes } = details;
+  evidence(poc, "assertion", {
+    ...attributes,
+    assertion_id: label,
+    label,
+    ...(responseStatus === undefined ? {} : { response_status: responseStatus }),
+    status,
+    assertion_status: status,
+  });
   (condition ? passed : failed).push(`${poc}: ${label}`);
   return condition;
 }
@@ -925,6 +933,9 @@ async function main() {
       candidate_prototype_status:candidateStatus,
       harness_execution_status:harnessStatus,
       database_quality_gate:databaseGate,
+      assertion_count: passed.length + failed.length,
+      assertion_pass_count: passed.length,
+      assertion_fail_count: failed.length,
       pass_count:passed.length,
       fail_count:failed.length,
       unrun,

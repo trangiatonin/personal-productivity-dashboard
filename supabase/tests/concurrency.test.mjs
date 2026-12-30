@@ -207,6 +207,9 @@ async function openScenario(scenario) {
     evidence(scenario, "cleanup_complete", {
       context_id: contextId,
       inventory_verified: true,
+      inventory_clear: true,
+      remaining_fixture_rows: { auth_users: 0, tasks: 0, habits: 0, goals: 0, notes: 0, finance: 0, projects: 0 },
+      expected_connections: connections.map((connection) => connection.application_name),
       inventory_scope: "scenario setup did not complete and no fixtures were created",
       connections_closed: cleanupFailures.length === 0,
       closed_connections: connections.filter((connection, index) => endings[index]?.status === "fulfilled").map((connection) => connection.application_name),
@@ -704,12 +707,17 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
       && state.note_state?.linked_entity_id === oldTarget
       && state.note_state?.linked_entity_id_is_number === false);
     evidence(scenario, "race_outcomes", {
+      target_identity: { linked_entity_type: "tasks", id: deleteTarget, id_is_number: false },
       transaction_a_sqlstate: transactionAOutcome?.error?.code ?? transactionAFinal?.sqlstate ?? null,
       transaction_b_sqlstate: transactionBOutcome?.error?.code ?? transactionBFinal?.sqlstate ?? null,
+      transaction_a_statement: { ok: Boolean(transactionAOutcome?.ok), sqlstate: transactionAOutcome?.error?.code ?? null, command_tag: transactionAOutcome?.result?.command ?? null, row_count: transactionAOutcome?.result?.rowCount ?? null },
+      transaction_b_statement: { ok: Boolean(transactionBOutcome?.ok), sqlstate: transactionBOutcome?.error?.code ?? null, command_tag: transactionBOutcome?.result?.command ?? null, row_count: transactionBOutcome?.result?.rowCount ?? null },
       transaction_a_commit_command_tag: transactionAFinal?.commandTag ?? transactionAFinal?.result?.command ?? null,
       transaction_b_commit_command_tag: transactionBFinal?.commandTag ?? transactionBFinal?.result?.command ?? null,
       transaction_a_committed: Boolean(transactionAFinal?.committed),
       transaction_b_committed: Boolean(transactionBFinal?.committed),
+      transaction_a_end_sqlstate: transactionAFinal?.sqlstate ?? transactionAFinal?.error?.code ?? null,
+      transaction_b_end_sqlstate: transactionBFinal?.sqlstate ?? transactionBFinal?.error?.code ?? null,
       schedule_observation: schedule.kind,
       schedule_classification: schedule.kind === "blocked"
         ? "observed_blocking"
