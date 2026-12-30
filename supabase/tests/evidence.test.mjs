@@ -25,6 +25,7 @@ import {
   verifiedLocalBaselineExit,
   verifyScenarioReporterAgreement,
 } from "./evidence.mjs";
+import { NOTE_LINK_CASES } from "./note-link-contracts.mjs";
 
 const scenarioIds = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1", "R1"];
 const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join("\n")}\n`;
@@ -80,21 +81,26 @@ function completeConcurrencyEvidence(statuses = {}, { deadlock = false } = {}) {
 }
 
 function nullMatrixEvent({ acceptedInvalidCount = 0, scope = "public.notes" } = {}) {
-  const results = [];
-  for (const operation of ["INSERT", "UPDATE"]) {
-    for (let index = 0; index < 9; index += 1) {
-      const numeric = index === 8;
-      results.push({
-        operation,
-        case: numeric ? "numeric task ID / true" : `matrix case ${index + 1}`,
-        linked_entity_id_is_number: numeric,
-        actual: numeric ? "accepted" : "rejected",
-        postcondition: true,
-      });
-    }
-  }
+  let remainingAcceptedInvalid = acceptedInvalidCount;
+  const results = ["INSERT", "UPDATE"].flatMap((operation) => NOTE_LINK_CASES.map((noteCase) => {
+    const acceptedInvalid = !noteCase.valid && remainingAcceptedInvalid > 0;
+    if (acceptedInvalid) remainingAcceptedInvalid -= 1;
+    return {
+      operation,
+      case: noteCase.name,
+      expected: noteCase.valid ? "accepted" : "rejected",
+      actual: noteCase.valid || acceptedInvalid ? "accepted" : "rejected",
+      linked_entity_type: noteCase.type,
+      linked_entity_id: noteCase.id,
+      linked_entity_id_is_number: noteCase.flag,
+      postcondition: true,
+    };
+  }));
+  const invalidCases = results.filter((item) => item.expected === "rejected" && item.actual === "accepted");
   return { event: "baseline_null_matrix_result", coverage_scope: scope, expected_case_count: 18, observed_case_count: 18,
-    accepted_invalid_count: acceptedInvalidCount, postconditions_verified: true, results };
+    accepted_invalid_count: invalidCases.length,
+    invalid_cases_accepted: invalidCases.map((item) => `${item.operation}: ${item.case}`),
+    postconditions_verified: true, results };
 }
 
 function addContextCleanupRecords(evidence, total) {
@@ -474,9 +480,10 @@ test("local expected exit requires successful pgTAP/HTTP/Auth and an explicit Po
   assert.equal(verifiedLocalBaselineExit({ log: log.replace("\"postgrestRlsHttp\":0", "\"postgrestRlsHttp\":1"), concurrencyEvidence, httpPoc, testExitCode: 1, httpPocOutcome: "failure", httpPocExitCode: 1, tests: "failure" }), false);
 });
 
-test("synthetic raw evidence passes native, Supabase, manifests, runtime gates, and the production global gate", () => {
+function syntheticGlobalGate(options = {}) {
   const nativeConcurrency = addContextCleanupRecords(completeConcurrencyEvidence(), 42);
   const nativeRuntimeEvents = JSON.parse(`[${nativeConcurrency.trim().split(/\r?\n/).join(",")}]`);
+  options.mutateNativeConcurrency?.(nativeRuntimeEvents);
   nativeRuntimeEvents.push({ scenario: "LEGACY_AUTH_DELETE", event: "legacy_auth_delete_result", status: "NOT_REPRODUCED",
     deletion: { statement: { attempted: true, ok: true, command_tag: "DELETE" }, commit: { attempted: true, ok: true, command_tag: "COMMIT" } }, other_user_unaffected: true });
   nativeRuntimeEvents.push({ scenario: "LEGACY_AUTH_DELETE", event: "legacy_auth_delete_cleanup", status: "PASS",
@@ -486,16 +493,19 @@ test("synthetic raw evidence passes native, Supabase, manifests, runtime gates, 
     { poc: "POC-01", ...nullMatrixEvent() },
     { poc: "POC-03", event: "race_result", isolation: "REPEATABLE READ", graph_has_cycle: false,
       transaction_a_commit_command_tag: "COMMIT", transaction_b_commit_command_tag: "ROLLBACK",
-      final_typed_graph: [{ id: "a", id_is_number: false, parent_task_id: null }], graph_oracle: { acyclic: true, cycles: [] } },
+      final_typed_graph: [{ user_id: "synthetic-user", id: "a", id_is_number: false, parent_task_id: null, parent_task_id_is_number: null }],
+      graph_oracle: { acyclic: true, cycles: [], invalidRows: [], danglingParents: [], typedGraphValid: true, typedNodeCount: 1 } },
     ...prototypeAssertions(80, "architecture-poc-native"),
     { event: "summary", suite: "architecture-poc-native", terminal: true, overall_status: "PASS", baseline_invariant_status: "PASS",
       candidate_prototype_status: "PASS", harness_execution_status: "PASS", database_quality_gate: "PASS", baseline_findings: [],
       assertion_count: 80, assertion_pass_count: 80, assertion_fail_count: 0, pass_count: 80, fail_count: 0,
       scratch_cleanup_status: "PASS", runtime_complete: true },
   ];
+  options.mutateNativePoc?.(nativePocEvents);
+  const nativeRemaining = options.omitNativeRemaining ? {} : { remaining: options.nativeRemaining ?? "0" };
   const nativeReport = nativeEvidence({
     commit: "synthetic-all-pass", runtime: { log: `PASS: 101 native PostgreSQL assertions\n${reporterSummary({ tests: 12, pass: 12, fail: 0 })}`,
-      evidence: jsonl(nativeRuntimeEvents), pocEvidence: jsonl(nativePocEvents), exitCode: 0, remaining: "0" },
+      evidence: jsonl(nativeRuntimeEvents), pocEvidence: jsonl(nativePocEvents), exitCode: 0, ...nativeRemaining },
     stepOutcome: "success", failureInjection: "success", cleanup: "success", architecturePocOutcome: "success", architecturePocExitCode: 0,
   });
 
@@ -538,6 +548,13 @@ test("synthetic raw evidence passes native, Supabase, manifests, runtime gates, 
   const supabaseManifest = { status: requiredStatus(localReport, /^- Supabase runtime required-evidence manifest: (PASS|FAIL)/m) };
   const nativeGate = requiredStatus(nativeReport, /^- Database Quality Gate: (PASS|FAIL|NOT RUN)/m);
   const supabaseGate = requiredStatus(localReport, /^- Database Quality Gate: (PASS|FAIL|NOT RUN)/m);
+  const gate = classifyGlobalDatabaseQualityGate({ manifests: { native: nativeManifest, supabase: supabaseManifest },
+    runtimeGates: { native: nativeGate, supabase: supabaseGate }, jobConclusions: { native: "success", supabase: "success" } });
+  return { nativeReport, localReport, gate };
+}
+
+test("synthetic raw evidence passes native, Supabase, manifests, runtime gates, and the production global gate", () => {
+  const { nativeReport, localReport, gate } = syntheticGlobalGate();
   assert.match(nativeReport, /Baseline Invariant Status: PASS/);
   assert.match(nativeReport, /Candidate\/Prototype Correctness Status: PASS/);
   assert.match(nativeReport, /Harness Execution Status: PASS/);
@@ -548,8 +565,55 @@ test("synthetic raw evidence passes native, Supabase, manifests, runtime gates, 
   assert.match(localReport, /Harness Execution Status: PASS/);
   assert.match(localReport, /Supabase runtime required-evidence manifest: PASS/);
   assert.match(localReport, /Database Quality Gate: PASS/);
-  assert.equal(classifyGlobalDatabaseQualityGate({ manifests: { native: nativeManifest, supabase: supabaseManifest },
-    runtimeGates: { native: nativeGate, supabase: supabaseGate }, jobConclusions: { native: "success", supabase: "success" } }), "PASS");
+  assert.equal(gate, "PASS");
+});
+
+test("B02 scratch inventory count one cannot produce global PASS", () => {
+  const result = syntheticGlobalGate({ nativeRemaining: "1" });
+  assert.notEqual(result.nativeReport.match(/^- Harness Execution Status: (\S+)/m)?.[1], "PASS");
+  assert.equal(result.gate, "FAIL");
+});
+
+test("B02 missing scratch inventory cannot produce global PASS", () => {
+  const result = syntheticGlobalGate({ omitNativeRemaining: true });
+  assert.notEqual(result.nativeReport.match(/^- Harness Execution Status: (\S+)/m)?.[1], "PASS");
+  assert.equal(result.gate, "FAIL");
+});
+
+test("B02 RR graph oracle cycle contradicting graph_has_cycle cannot produce global PASS", () => {
+  const result = syntheticGlobalGate({ mutateNativePoc(events) {
+    const race = events.find((item) => item.poc === "POC-03");
+    race.graph_has_cycle = false;
+    race.transaction_a_commit_command_tag = "COMMIT";
+    race.transaction_b_commit_command_tag = "COMMIT";
+    race.final_typed_graph = [
+      { user_id: "synthetic-user", id: "a", id_is_number: false, parent_task_id: "b", parent_task_id_is_number: false },
+      { user_id: "synthetic-user", id: "b", id_is_number: false, parent_task_id: "a", parent_task_id_is_number: false },
+    ];
+    race.graph_oracle = { acyclic: false, cycles: [[{ user_id: "synthetic-user", id: "a", id_is_number: false }, { user_id: "synthetic-user", id: "b", id_is_number: false }]], invalidRows: [], danglingParents: [], typedGraphValid: false };
+  } });
+  assert.match(result.nativeReport, /DB-01\/CF-03: (?:INCONCLUSIVE|FAIL)/);
+  assert.equal(result.gate, "FAIL");
+});
+
+test("B02 failed A3 subscenario contradicting parent PASS cannot produce global PASS", () => {
+  const result = syntheticGlobalGate({ mutateNativeConcurrency(events) {
+    events.find((item) => item.scenario === "A3" && item.event === "subscenario_result").status = "FAIL";
+  } });
+  assert.notEqual(result.nativeReport.match(/^- Harness Execution Status: (\S+)/m)?.[1], "PASS");
+  assert.equal(result.gate, "FAIL");
+});
+
+test("B02 duplicate and accepted invalid NULL matrix cases with stale count cannot produce global PASS", () => {
+  const result = syntheticGlobalGate({ mutateNativePoc(events) {
+    const matrix = events.find((item) => item.poc === "POC-01");
+    matrix.results[1].case = matrix.results[0].case;
+    matrix.results[1].actual = "accepted";
+    matrix.accepted_invalid_count = 0;
+    matrix.invalid_cases_accepted = [];
+  } });
+  assert.match(result.nativeReport, /DB-02\/CF-01: (?:INCONCLUSIVE|FAIL)/);
+  assert.equal(result.gate, "FAIL");
 });
 
 test("skipped suites are NOT RUN and native evidence does not claim unobserved assertions", () => {

@@ -1,3 +1,6 @@
+import { NOTE_LINK_CASES } from "./note-link-contracts.mjs";
+import { analyzeTaskGraph } from "./task-graph-oracle.mjs";
+
 const RESULT = Object.freeze({ PASS: "PASS", FAIL: "FAIL", NOT_RUN: "NOT RUN", INCONCLUSIVE: "INCONCLUSIVE" });
 const SCENARIO_IDS = Object.freeze(["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1", "R1"]);
 const SCENARIO_SUBSCENARIOS = Object.freeze({
@@ -275,6 +278,10 @@ export function parseScenarioEvidence(jsonl, stepOutcome) {
     const result = subscenarioResults.find((item) => item.scenario === scenario && item.subcase === subcase);
     return count === 1 && [RESULT.PASS, RESULT.FAIL, RESULT.INCONCLUSIVE].includes(result?.status);
   })) && subscenarioResults.length === Object.values(SCENARIO_SUBSCENARIOS).reduce((total, cases) => total + cases.length, 0);
+  const subscenarioConsistent = Object.entries(SCENARIO_SUBSCENARIOS).every(([scenario, expected]) => {
+    if (byId.get(scenario) !== RESULT.PASS) return true;
+    return expected.every((subcase) => subscenarioResults.find((item) => item.scenario === scenario && item.subcase === subcase)?.status === RESULT.PASS);
+  });
   const hasCompleteSummary = summaries.length === 1
     && summary?.suite === "concurrency"
     && summary?.terminal === true
@@ -287,6 +294,7 @@ export function parseScenarioEvidence(jsonl, stepOutcome) {
     && scenarioResultById.size === SCENARIO_IDS.length
     && summary.scenarios.every((item) => scenarioResultById.get(item.id) === item.status)
     && subscenarioComplete
+    && subscenarioConsistent
     && parsed.complete;
   const scenarios = Object.fromEntries(SCENARIO_IDS.map((id) => {
     if (!stepOutcome || stepOutcome === "skipped") return [id, RESULT.NOT_RUN];
@@ -496,18 +504,48 @@ export function classifyBaselineInvariants({ runtime = "global", concurrency = "
     "baseline_null_match_simple_bypass",
     "baseline_null_matrix_result",
   ].includes(item.event));
-  const nullAccepted = nullEvents.some((item) => item.accepted === true || Number(item.accepted_invalid_count ?? 0) > 0 || item.classification === RESULT.FAIL);
+  const rawMatrixInvalidAccepted = (item) => Array.isArray(item.results)
+    && item.results.some((result) => result?.expected === "rejected" && result?.actual === "accepted");
+  const nullAccepted = nullEvents.some((item) => item.accepted === true || Number(item.accepted_invalid_count ?? 0) > 0
+    || item.classification === RESULT.FAIL || rawMatrixInvalidAccepted(item));
   const matrixEvents = nullEvents.filter((item) => item.event === "baseline_null_matrix_result");
-  const matrixRecordComplete = (item) => item.coverage_scope === "public.notes"
+  const expectedNoteCases = new Map(NOTE_LINK_CASES.map((noteCase) => [noteCase.name, noteCase]));
+  const matrixRecordComplete = (item) => {
+    if (!(item.coverage_scope === "public.notes"
     && item.expected_case_count === 18
     && item.observed_case_count === 18
     && item.postconditions_verified === true
     && Array.isArray(item.results)
-    && item.results.length === 18
-    && item.results.every((result) => result.postcondition === true)
-    && ["INSERT", "UPDATE"].every((operation) => item.results.filter((result) => result.operation === operation).length === 9)
-    && item.results.some((result) => result.operation === "INSERT" && result.linked_entity_id_is_number === true && result.actual === "accepted")
-    && item.results.some((result) => result.operation === "UPDATE" && result.linked_entity_id_is_number === true && result.actual === "accepted");
+      && item.results.length === 18
+      && item.results.every((result) => result.postcondition === true
+        && ["accepted", "rejected"].includes(result.expected)
+        && ["accepted", "rejected"].includes(result.actual)))) return false;
+    const identities = item.results.map((result) => `${result.operation}\u0000${result.case}`);
+    if (new Set(identities).size !== 18) return false;
+    const expectedIdentities = new Set();
+    for (const operation of ["INSERT", "UPDATE"]) {
+      for (const noteCase of NOTE_LINK_CASES) expectedIdentities.add(`${operation}\u0000${noteCase.name}`);
+    }
+    if (identities.some((identity) => !expectedIdentities.has(identity))
+      || expectedIdentities.size !== identities.length
+      || !["INSERT", "UPDATE"].every((operation) => item.results.filter((result) => result.operation === operation).length === 9)) return false;
+    for (const result of item.results) {
+      const expectedCase = expectedNoteCases.get(result.case);
+      if (!expectedCase || result.expected !== (expectedCase.valid ? "accepted" : "rejected")) return false;
+      if (result.linked_entity_type !== expectedCase.type || result.linked_entity_id_is_number !== expectedCase.flag) return false;
+      if (expectedCase.id === null && result.linked_entity_id !== null) return false;
+      if (expectedCase.id !== null && (result.linked_entity_id === null || result.linked_entity_id === undefined)) return false;
+    }
+    const invalidAccepted = item.results.filter((result) => result.expected === "rejected" && result.actual === "accepted")
+      .map((result) => `${result.operation}: ${result.case}`);
+    return Number.isInteger(item.accepted_invalid_count)
+      && item.accepted_invalid_count === invalidAccepted.length
+      && Array.isArray(item.invalid_cases_accepted)
+      && item.invalid_cases_accepted.length === invalidAccepted.length
+      && item.invalid_cases_accepted.every((value, index) => value === invalidAccepted[index])
+      && ["INSERT", "UPDATE"].every((operation) => item.results.some((result) => result.operation === operation
+        && result.case === NOTE_LINK_CASES.at(-1).name && result.expected === "accepted" && result.actual === "accepted"));
+  };
   const nullComplete = matrixEvents.length > 0 && matrixEvents.every(matrixRecordComplete);
   findings.push(nullEvents.length
     ? baselineFinding(BASELINE_FINDING_IDS[0], nullAccepted ? RESULT.FAIL : nullComplete ? RESULT.PASS : RESULT.INCONCLUSIVE,
@@ -520,15 +558,33 @@ export function classifyBaselineInvariants({ runtime = "global", concurrency = "
 
   const rr = runtime === "supabase" ? [] : nativeParsed.events.filter((item) => item.poc === "POC-03" && item.event === "race_result" && String(item.isolation).toLowerCase() === "repeatable read");
   const rrBaselineFinding = runtime !== "supabase" && nativeParsed.events.some((item) => item.event === "baseline_finding" && item.id === BASELINE_FINDING_IDS[1] && item.status === RESULT.FAIL);
-  const rrCycleCommitted = rr.some((item) => item.graph_has_cycle === true
+  const rrGraphAssessments = rr.map((item) => {
+    if (!Array.isArray(item.final_typed_graph) || !item.graph_oracle || !Array.isArray(item.graph_oracle.cycles)) {
+      return { complete: false, hasCycle: false };
+    }
+    const actualGraph = analyzeTaskGraph(item.final_typed_graph);
+    const oracle = item.graph_oracle;
+    const sameCycles = JSON.stringify(actualGraph.cycles) === JSON.stringify(oracle.cycles);
+    const oracleInternallyConsistent = typeof oracle.acyclic === "boolean"
+      && Array.isArray(oracle.invalidRows) && Array.isArray(oracle.danglingParents)
+      && oracle.acyclic === (oracle.cycles.length === 0 && oracle.invalidRows.length === 0)
+      && typeof oracle.typedGraphValid === "boolean"
+      && oracle.typedGraphValid === (oracle.cycles.length === 0 && oracle.invalidRows.length === 0 && oracle.danglingParents.length === 0);
+    const complete = oracleInternallyConsistent
+      && sameCycles
+      && item.graph_has_cycle === (actualGraph.cycles.length > 0)
+      && oracle.acyclic === actualGraph.acyclic
+      && oracle.typedGraphValid === actualGraph.typedGraphValid;
+    return { complete, hasCycle: actualGraph.cycles.length > 0 };
+  });
+  const rrCycleCommitted = rr.some((item, index) => (rrGraphAssessments[index]?.hasCycle
+    || item.graph_has_cycle === true || (Array.isArray(item.graph_oracle?.cycles) && item.graph_oracle.cycles.length > 0))
     && item.transaction_a_commit_command_tag === "COMMIT"
     && item.transaction_b_commit_command_tag === "COMMIT")
     || rrBaselineFinding;
-  const rrScheduleComplete = rr.some((item) => ["COMMIT", "ROLLBACK"].includes(item.transaction_a_commit_command_tag)
+  const rrScheduleComplete = rr.length === 1 && rr.some((item, index) => ["COMMIT", "ROLLBACK"].includes(item.transaction_a_commit_command_tag)
     && ["COMMIT", "ROLLBACK"].includes(item.transaction_b_commit_command_tag)
-    && typeof item.graph_has_cycle === "boolean"
-    && Array.isArray(item.final_typed_graph)
-    && item.graph_oracle && typeof item.graph_oracle.acyclic === "boolean");
+    && rrGraphAssessments[index]?.complete);
   findings.push(runtime === "supabase" ? notApplicable(BASELINE_FINDING_IDS[1], "RR cycle evidence is native PostgreSQL-only.") : rr.length || rrBaselineFinding
     ? baselineFinding(BASELINE_FINDING_IDS[1], rrCycleCommitted ? RESULT.FAIL : rrScheduleComplete ? RESULT.PASS : RESULT.INCONCLUSIVE,
       "Concurrent REPEATABLE READ graph writes cannot both commit a cycle.",
@@ -638,8 +694,9 @@ export function classifyPrototypeCorrectness(pocEvidence, stepOutcome, suite) {
 
 export function classifyHarnessExecution({ runtimeOutcome, runtimeExitCode, summaryComplete, evidenceComplete, cleanupStatuses = [], verifiedExpectedFailure = false } = {}) {
   if (cleanupStatuses.includes(RESULT.FAIL)) return RESULT.FAIL;
-  if (!summaryComplete || evidenceComplete === false) return runtimeOutcome === "skipped" ? RESULT.NOT_RUN : RESULT.INCONCLUSIVE;
   if (runtimeOutcome === "skipped" || runtimeOutcome === undefined) return RESULT.NOT_RUN;
+  if (cleanupStatuses.some((status) => status !== RESULT.PASS)) return RESULT.INCONCLUSIVE;
+  if (!summaryComplete || evidenceComplete === false) return RESULT.INCONCLUSIVE;
   if (runtimeExitCode !== undefined && runtimeExitCode !== null && Number(runtimeExitCode) !== 0) {
     return Number(runtimeExitCode) === 1 && runtimeOutcome === "failure" && verifiedExpectedFailure ? RESULT.PASS : RESULT.FAIL;
   }
