@@ -9,4 +9,7 @@ export const NOTE_NULL_MATRIX = Object.freeze([
   { type: "tasks", id: "target", flag: false, valid: true, name: "non-NULL / non-NULL / false" },
 ]);
 
+export const NOTE_NUMERIC_FLAG_TRUE = Object.freeze({ type: "tasks", id: "target", flag: true, valid: true, name: "numeric task ID / true" });
+export const NOTE_LINK_CASES = Object.freeze([...NOTE_NULL_MATRIX, NOTE_NUMERIC_FLAG_TRUE]);
+
 export const SUPPORTED_NOTE_LINK_TYPES = Object.freeze(["tasks", "goals", "projects"]);

@@ -6,7 +6,7 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import pg from "pg";
-import { verifyPostgresIdentity } from "./database-safety.mjs";
+import { validateNativePostgresAdminTarget, verifyEffectiveRuntimeSchema, verifyPostgresIdentity } from "./database-safety.mjs";
 import { withScratchDatabases } from "./native-postgres-runner-core.mjs";
 
 const { Client } = pg;
@@ -17,24 +17,6 @@ const args = new Set(process.argv.slice(2));
 const failureSelfTest = args.has("--self-test-migration-failure");
 for (const arg of args) {
   if (arg !== "--self-test-migration-failure") throw new Error(`Unknown runner option '${arg}'.`);
-}
-
-function parseAdminUrl(value) {
-  if (!value) throw new Error("Set PPD_PG_URL to an administrative URL for a local PostgreSQL 17 test instance.");
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error("PPD_PG_URL is invalid.");
-  }
-  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error("PPD_PG_URL must use PostgreSQL.");
-  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host !== "127.0.0.1" && host !== "::1") throw new Error("PPD_PG_URL must use literal host loopback 127.0.0.1 or ::1.");
-  if (decodeURIComponent(url.pathname.replace(/^\//, "")) !== "postgres") {
-    throw new Error("PPD_PG_URL must target the local administrative database named postgres.");
-  }
-  if (url.search || url.hash) throw new Error("PPD_PG_URL must not include query or fragment options.");
-  return { url, host, port: url.port || "5432", database: "postgres" };
 }
 
 async function discoverMigrations() {
@@ -105,7 +87,7 @@ async function runNodeRegression(script, database, label, targetUrl) {
 }
 
 async function main() {
-  const adminTarget = parseAdminUrl(process.env.PPD_PG_URL);
+  const adminTarget = validateNativePostgresAdminTarget(process.env.PPD_PG_URL);
   const admin = new Client({ connectionString: adminTarget.url.toString(), application_name: "ppd-env061-runner-admin" });
   let connected = false;
   try {
@@ -151,6 +133,16 @@ async function main() {
           throw new Error("Failure injection unexpectedly succeeded.");
         }
         for (const migration of migrations) await psql(freshDatabase, { file: migration });
+        const freshUrl = new URL(adminTarget.url.toString());
+        freshUrl.pathname = `/${freshDatabase}`;
+        const schemaClient = new Client({ connectionString: freshUrl.toString(), application_name: "ppd-env061-native-effective-schema" });
+        try {
+          await schemaClient.connect();
+          const effectiveSchema = await verifyEffectiveRuntimeSchema(schemaClient);
+          console.log(`EFFECTIVE RUNTIME SCHEMA: database=${freshDatabase} collections=${effectiveSchema.tables.length} RLS=enabled policies=${effectiveSchema.policies.length} constraints=${effectiveSchema.constraints.map((item) => `${item.constraint_name}:${item.validated ? "validated" : "not-validated"}`).join(",")}`);
+        } finally {
+          await schemaClient.end();
+        }
         await psql(freshDatabase, { file: collectionTest });
 
         await psql(legacyDatabase, { file: harness });

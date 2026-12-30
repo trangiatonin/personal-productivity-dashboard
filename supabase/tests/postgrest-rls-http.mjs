@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry } from "./auth-fixtures.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry, paginateAuthAdminUsers } from "./auth-fixtures.mjs";
 import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
@@ -146,10 +146,11 @@ async function createUser(baseUrl, serviceKey, anonKey, suffix, label, registry)
       return created.value?.user ?? created.value;
     },
     reconcile: async ({ email: exactEmail }) => {
-      const list = await apiRequest(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100", { label: "current-run Auth fixture reconciliation" });
-      expectStatus(list.response, 200, "current-run Auth fixture reconciliation");
-      const users = Array.isArray(list.value) ? list.value : list.value?.users;
-      if (!Array.isArray(users)) throw new Error("Auth fixture reconciliation returned no user inventory.");
+      const users = await paginateAuthAdminUsers(async (page, perPage) => {
+        const list = await apiRequest(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users?page=${page}&perPage=${perPage}`, { label: "current-run Auth fixture reconciliation" });
+        expectStatus(list.response, 200, "current-run Auth fixture reconciliation");
+        return list.value;
+      });
       return users.filter((user) => user.email === exactEmail);
     },
     login: async (user) => {
@@ -178,10 +179,11 @@ async function deleteUser(baseUrl, serviceKey, userId) {
 }
 
 async function usersForRunMarker(baseUrl, serviceKey, marker) {
-  const result = await apiRequest(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100", { label: "Auth fixture marker inventory" });
-  expectStatus(result.response, 200, "Auth fixture marker inventory");
-  const users = Array.isArray(result.value) ? result.value : result.value?.users;
-  if (!Array.isArray(users)) throw new Error("Auth fixture marker inventory returned no user list.");
+  const users = await paginateAuthAdminUsers(async (page, perPage) => {
+    const result = await apiRequest(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users?page=${page}&perPage=${perPage}`, { label: "Auth fixture marker inventory" });
+    expectStatus(result.response, 200, "Auth fixture marker inventory");
+    return result.value;
+  });
   return users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${marker}-`));
 }
 

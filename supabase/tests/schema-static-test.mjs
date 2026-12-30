@@ -71,6 +71,8 @@ const harness = await readFile(new URL("./native-postgres-harness.sql", import.m
 const packageJson = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
 const config = await readFile(new URL("../config.jsonc", import.meta.url), "utf8");
 const localRunner = await readFile(new URL("./run-local-supabase-tests.mjs", import.meta.url), "utf8");
+const nativeRunner = await readFile(new URL("./run-native-postgres.mjs", import.meta.url), "utf8");
+const databaseSafety = await readFile(new URL("./database-safety.mjs", import.meta.url), "utf8");
 const sqlAssertions = (suite.match(/^\s*select\s+(?:ok|is|throws_ok|lives_ok)\(/gim) ?? []).length;
 check(() => assert.ok(sqlAssertions >= 101, "Do not reduce the existing pgTAP regression assertion inventory"));
 check(() => assert.match(suite, /^\s*select\s+\*\s+from\s+no_plan\(\);/im, "pgTAP no_plan() syntax"));
@@ -80,5 +82,9 @@ check(() => assert.equal(packageJson.scripts["test:db:sql"], "supabase test db s
 check(() => assert.match(localRunner, /"supabase\/tests\/collection-integrity\.test\.sql"/, "local pgTAP runner passes an explicit SQL path"));
 check(() => assert.match(config, /"project_id"\s*:\s*"personal-productivity-dashboard-test"/, "local Supabase stack has a dedicated test project ID"));
 check(() => assert.match(config, /"seed"\s*:\s*\{[\s\S]*?"enabled"\s*:\s*false/, "test stack seeds are disabled without seed fixtures"));
+check(() => assert.match(databaseSafety, /export async function verifyEffectiveRuntimeSchema\(/, "live runtime catalog assertions are separate from migration text assertions"));
+check(() => assert.match(localRunner, /verifyEffectiveRuntimeSchema\(db\)/, "Supabase local evaluates the effective runtime schema"));
+check(() => assert.match(nativeRunner, /verifyEffectiveRuntimeSchema\(schemaClient\)/, "native PostgreSQL evaluates the effective runtime schema"));
 
-console.log(`PASS: ${assertionCount} static schema assertions; ${orderedNames.length} migrations inventoried in timestamp order; ${sqlAssertions} pgTAP assertions retained.`);
+console.log(`PASS: ${assertionCount} historical migration-source and harness assertions; ${orderedNames.length} migrations inventoried in timestamp order; ${sqlAssertions} pgTAP assertions retained.`);
+console.log("EFFECTIVE RUNTIME SCHEMA ASSERTIONS: executed separately by native PostgreSQL and local Supabase jobs against pg_catalog and pg_policies.");

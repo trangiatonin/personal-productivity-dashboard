@@ -1,4 +1,6 @@
 const LOOPBACK = new Set(["127.0.0.1", "::1"]);
+const COLLECTION_TABLES = Object.freeze(["tasks", "habits", "goals", "notes", "finance", "projects"]);
+const EFFECTIVE_CONSTRAINTS = Object.freeze(["tasks_pkey", "notes_pkey", "notes_linked_entity_pair", "tasks_no_self_parent", "tasks_numeric_id_canonical", "projects_numeric_id_canonical", "notes_tags_nonblank"]);
 
 export const LOCAL_SUPABASE = Object.freeze({
   projectId: "personal-productivity-dashboard-test",
@@ -73,6 +75,24 @@ export function validateDatabaseTestTarget(connectionString, env = process.env) 
   return { mode, host, port, database, url };
 }
 
+export function validateNativePostgresAdminTarget(connectionString) {
+  if (!connectionString) throw new Error("PPD_PG_URL is required for native PostgreSQL tests.");
+  let url;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    throw new Error("PPD_PG_URL is invalid.");
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error("PPD_PG_URL must use PostgreSQL.");
+  }
+  if (url.search || url.hash) throw new Error("PPD_PG_URL must not include query or fragment options.");
+  const host = requireLoopback(url.hostname, "PPD_PG_URL endpoint");
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (database !== "postgres") throw new Error("PPD_PG_URL must target the local administrative database named postgres.");
+  return { url, host, port: url.port || "5432", database };
+}
+
 export function validateLocalSupabaseApiTarget(apiUrl, env = process.env) {
   if (env.PPD_TEST_ENV !== "local-supabase"
     || env.PPD_ALLOW_LOCAL_SUPABASE_TESTS !== "1"
@@ -127,4 +147,39 @@ export async function verifyPostgresIdentity(client, target) {
     throw new Error("Connected PostgreSQL listener port does not match the local Supabase test container.");
   }
   return identity;
+}
+
+export async function verifyEffectiveRuntimeSchema(client) {
+  const tables = await client.query(
+    "select c.relname as table_name, c.relrowsecurity as rls_enabled from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind='r' and c.relname=any($1::text[]) order by c.relname",
+    [COLLECTION_TABLES],
+  );
+  const observedTables = tables.rows.map((row) => row.table_name);
+  if (JSON.stringify(observedTables) !== JSON.stringify([...COLLECTION_TABLES].sort())) {
+    throw new Error("Effective runtime schema does not contain the six required public collections.");
+  }
+  if (tables.rows.some((row) => row.rls_enabled !== true)) throw new Error("Effective runtime schema has a collection without RLS enabled.");
+
+  const policies = await client.query(
+    "select tablename as table_name, array_agg(distinct cmd order by cmd) as commands from pg_catalog.pg_policies where schemaname='public' and tablename=any($1::text[]) group by tablename order by tablename",
+    [COLLECTION_TABLES],
+  );
+  const expectedCommands = ["DELETE", "INSERT", "SELECT", "UPDATE"];
+  if (policies.rowCount !== COLLECTION_TABLES.length || policies.rows.some((row) => expectedCommands.some((command) => !row.commands.includes(command)))) {
+    throw new Error("Effective runtime schema does not expose the four owner-policy commands on every collection.");
+  }
+
+  const constraints = await client.query(
+    "select con.conname as constraint_name, con.convalidated as validated from pg_catalog.pg_constraint con join pg_catalog.pg_class rel on rel.oid=con.conrelid join pg_catalog.pg_namespace n on n.oid=rel.relnamespace where n.nspname='public' and rel.relname=any($1::text[]) and con.conname=any($2::text[]) order by con.conname",
+    [COLLECTION_TABLES, EFFECTIVE_CONSTRAINTS],
+  );
+  const constraintNames = constraints.rows.map((row) => row.constraint_name);
+  if (EFFECTIVE_CONSTRAINTS.some((name) => !constraintNames.includes(name))) {
+    throw new Error("Effective runtime schema is missing a required integrity constraint.");
+  }
+  return {
+    tables: tables.rows,
+    policies: policies.rows,
+    constraints: constraints.rows,
+  };
 }

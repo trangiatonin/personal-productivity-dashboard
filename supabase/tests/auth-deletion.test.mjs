@@ -12,50 +12,44 @@ import {
   cleanupRegisteredAuthUsers,
   createAndRegisterAuthUser,
   createAuthFixtureRegistry,
+  inventoryThenClose,
   markAuthFixtureDeleted,
+  paginateAuthAdminUsers,
 } from "./auth-fixtures.mjs";
 
 const { Client } = pg;
 const COLLECTIONS = Object.freeze(["tasks", "habits", "goals", "notes", "finance", "projects"]);
 
 async function adminUsersByEmail(baseUrl, serviceKey, email) {
-  const matches = [];
-  for (let page = 1; page <= 100; page += 1) {
+  const users = await paginateAuthAdminUsers(async (page, perPage) => {
     const url = new URL("/auth/v1/admin/users", baseUrl);
     url.searchParams.set("page", String(page));
-    url.searchParams.set("perPage", "100");
+    url.searchParams.set("perPage", String(perPage));
     const response = await fetch(url, {
       headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error(`Auth fixture reconciliation returned HTTP ${response.status}.`);
     const payload = await response.json();
-    const users = Array.isArray(payload) ? payload : payload.users;
-    if (!Array.isArray(users)) throw new Error("Auth fixture reconciliation response did not contain a user list.");
-    matches.push(...users.filter((user) => user.email === email));
-    if (users.length < 100) break;
-  }
-  return matches;
+    return Array.isArray(payload) ? payload : payload;
+  });
+  return users.filter((user) => user.email === email);
 }
 
 async function adminUsersByRunMarker(baseUrl, serviceKey, runMarker) {
-  const matches = [];
-  for (let page = 1; page <= 100; page += 1) {
+  const users = await paginateAuthAdminUsers(async (page, perPage) => {
     const url = new URL("/auth/v1/admin/users", baseUrl);
     url.searchParams.set("page", String(page));
-    url.searchParams.set("perPage", "100");
+    url.searchParams.set("perPage", String(perPage));
     const response = await fetch(url, {
       headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error(`Auth run-marker inventory returned HTTP ${response.status}.`);
     const payload = await response.json();
-    const users = Array.isArray(payload) ? payload : payload.users;
-    if (!Array.isArray(users)) throw new Error("Auth run-marker inventory response did not contain a user list.");
-    matches.push(...users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${runMarker}-`)));
-    if (users.length < 100) break;
-  }
-  return matches;
+    return payload;
+  });
+  return users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${runMarker}-`));
 }
 
 async function createRegisteredUser(baseUrl, anonKey, serviceKey, registry, label) {
@@ -204,25 +198,35 @@ test("Supabase Auth deletion removes only selected user's six collections and ve
   } catch (error) {
     primaryFailure = error;
   } finally {
-    cleanupResult = await cleanupRegisteredAuthUsers(
-      registry,
-      (id) => deleteUser(baseUrl, serviceKey, id),
-      async (id) => {
-        const apiAbsent = await authUserIsAbsent(baseUrl, serviceKey, id);
-        const remaining = await fixtureInventory(db, [id]);
-        return apiAbsent && remaining.auth_users === 0 && Object.values(remaining.collections).every((count) => Number(count) === 0);
-      },
-    );
-    const afterCleanup = await fixtureInventory(db, registry.users.map((fixture) => fixture.id));
-    const authAfterCleanup = await adminUsersByRunMarker(baseUrl, serviceKey, registry.runMarker);
-    if (authAfterCleanup.length || afterCleanup.auth_users || Object.values(afterCleanup.collections).some((count) => Number(count) !== 0)) {
-      cleanupResult.failures.push({ id: "run-marker-inventory", error: new Error("Current-run Auth or collection fixtures remain after cleanup.") });
-    }
-    console.log(`AUTH FIXTURE INVENTORY AFTER: ${JSON.stringify({ marker: registry.runMarker, deleted_ids: cleanupResult.deleted, remaining_ids: cleanupResult.remaining, inventory: afterCleanup, cleanup_failures: cleanupResult.failures.map(({ id }) => id) })}`);
+    cleanupResult = { deleted: [], failures: [], remaining: registry.users.filter((fixture) => fixture.status !== "verified_deleted").map((fixture) => fixture.id) };
     try {
-      await db.end();
+      cleanupResult = await cleanupRegisteredAuthUsers(
+        registry,
+        (id) => deleteUser(baseUrl, serviceKey, id),
+        async (id) => {
+          const apiAbsent = await authUserIsAbsent(baseUrl, serviceKey, id);
+          const remaining = await fixtureInventory(db, [id]);
+          return apiAbsent && remaining.auth_users === 0 && Object.values(remaining.collections).every((count) => Number(count) === 0);
+        },
+      );
     } catch (error) {
-      cleanupResult.failures.push({ id: "database-connection", error });
+      cleanupResult.failures.push({ id: "auth-cleanup", error });
+    }
+    try {
+      const { afterCleanup, authAfterCleanup } = await inventoryThenClose({
+        inventory: async () => ({
+          afterCleanup: await fixtureInventory(db, registry.users.map((fixture) => fixture.id)),
+          authAfterCleanup: await adminUsersByRunMarker(baseUrl, serviceKey, registry.runMarker),
+        }),
+        close: () => db.end(),
+      });
+      if (authAfterCleanup.length || afterCleanup.auth_users || Object.values(afterCleanup.collections).some((count) => Number(count) !== 0)) {
+        cleanupResult.failures.push({ id: "run-marker-inventory", error: new Error("Current-run Auth or collection fixtures remain after cleanup.") });
+      }
+      console.log(`AUTH FIXTURE INVENTORY AFTER: ${JSON.stringify({ marker: registry.runMarker, deleted_ids: cleanupResult.deleted, remaining_ids: cleanupResult.remaining, inventory: afterCleanup, auth_marker_count: authAfterCleanup.length, cleanup_failures: cleanupResult.failures.map(({ id }) => id) })}`);
+    } catch (error) {
+      cleanupResult.failures.push({ id: "run-marker-inventory", error });
+      console.error(`AUTH FIXTURE INVENTORY AFTER: verification failed (${error.message})`);
     }
   }
   if (cleanupResult.failures.length) {

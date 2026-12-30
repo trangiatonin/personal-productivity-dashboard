@@ -5,12 +5,58 @@ export function createAuthFixtureRegistry(runMarker = `ppd-test-${randomUUID()}`
   return { runMarker, users: [] };
 }
 
+export async function paginateAuthAdminUsers(fetchPage, { pageSize = 100, maxPages = 100 } = {}) {
+  if (typeof fetchPage !== "function") throw new TypeError("Auth admin pagination requires a page fetch function.");
+  if (!Number.isInteger(pageSize) || pageSize < 1 || !Number.isInteger(maxPages) || maxPages < 1) {
+    throw new RangeError("Auth admin pagination limits must be positive integers.");
+  }
+  const users = [];
+  const seenIds = new Set();
+  for (let page = 1; page <= maxPages; page += 1) {
+    const result = await fetchPage(page, pageSize);
+    const current = Array.isArray(result) ? result : result?.users;
+    if (!Array.isArray(current) || current.length > pageSize) {
+      throw new Error(`Auth admin inventory page ${page} was malformed.`);
+    }
+    for (const user of current) {
+      if (typeof user?.id !== "string" || !user.id) throw new Error(`Auth admin inventory page ${page} contained a user without an ID.`);
+      if (seenIds.has(user.id)) throw new Error(`Auth admin inventory repeated user ID '${user.id}' across pages.`);
+      seenIds.add(user.id);
+      users.push(user);
+    }
+    if (current.length < pageSize) return users;
+  }
+  throw new Error(`Auth admin inventory reached the ${maxPages}-page safety limit without a terminal page.`);
+}
+
+export async function inventoryThenClose({ inventory, close }) {
+  let value;
+  let inventoryError;
+  let closeError;
+  try {
+    value = await inventory();
+  } catch (error) {
+    inventoryError = error;
+  }
+  try {
+    await close();
+  } catch (error) {
+    closeError = error;
+  }
+  if (inventoryError && closeError) {
+    throw new AggregateError([inventoryError, closeError], "Final fixture inventory and database connection cleanup both failed.");
+  }
+  if (inventoryError) throw inventoryError;
+  if (closeError) throw closeError;
+  return value;
+}
+
 export function registerAuthFixture(registry, user, metadata = {}) {
   const id = user?.id;
   if (typeof id !== "string" || id.length === 0) throw new Error("Cannot register an Auth fixture without its returned user ID.");
   const email = user?.email ?? metadata.email ?? null;
   if (registry && !Array.isArray(registry) && Array.isArray(registry.users)) {
-    if (registry.runMarker && email && !email.includes(registry.runMarker)) {
+    if (registry.runMarker && (typeof email !== "string" || !email.startsWith(`${registry.runMarker}-`))) {
       throw new Error("Refusing to register an Auth fixture whose email is outside this test run marker.");
     }
     if (!registry.users.some((item) => item.id === id)) {
@@ -69,7 +115,16 @@ function registeredIds(registry) {
 export async function cleanupRegisteredAuthUsers(registry, deleteUser, verifyDeleted = null) {
   const deleted = [];
   const failures = [];
-  for (const id of registeredIds(registry).reverse()) {
+  const ids = registeredIds(registry);
+  if (registry && !Array.isArray(registry) && Array.isArray(registry.users) && registry.runMarker) {
+    for (const fixture of registry.users.filter((item) => item.status !== "verified_deleted")) {
+      if (typeof fixture.email !== "string" || !fixture.email.startsWith(`${registry.runMarker}-`)) {
+        failures.push({ id: fixture.id, error: new Error("Refusing cleanup of an Auth identity outside the exact current-run email marker.") });
+      }
+    }
+  }
+  for (const id of ids.reverse()) {
+    if (failures.some((item) => item.id === id)) continue;
     try {
       await deleteUser(id);
       if (typeof verifyDeleted === "function" && await verifyDeleted(id) !== true) {

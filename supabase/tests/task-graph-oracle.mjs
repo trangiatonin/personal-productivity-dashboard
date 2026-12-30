@@ -5,6 +5,7 @@ function identityKey(userId, id, isNumber) {
 export function analyzeTaskGraph(rows) {
   const byIdentity = new Map();
   const invalidRows = [];
+  const danglingParents = [];
   for (const row of rows) {
     const hasParentId = row.parent_task_id !== null && row.parent_task_id !== undefined;
     const hasParentFlag = row.parent_task_id_is_number !== null && row.parent_task_id_is_number !== undefined;
@@ -18,6 +19,20 @@ export function analyzeTaskGraph(rows) {
     const key = identityKey(row.user_id, row.id, row.id_is_number);
     if (byIdentity.has(key)) invalidRows.push(row);
     else byIdentity.set(key, row);
+  }
+
+  for (const row of byIdentity.values()) {
+    if (row.parent_task_id === null || row.parent_task_id === undefined) continue;
+    const parentKey = identityKey(row.user_id, row.parent_task_id, row.parent_task_id_is_number);
+    if (!byIdentity.has(parentKey)) {
+      danglingParents.push({
+        user_id: row.user_id,
+        id: row.id,
+        id_is_number: row.id_is_number,
+        parent_task_id: row.parent_task_id,
+        parent_task_id_is_number: row.parent_task_id_is_number,
+      });
+    }
   }
 
   const cycles = [];
@@ -49,6 +64,8 @@ export function analyzeTaskGraph(rows) {
     acyclic: cycles.length === 0 && invalidRows.length === 0,
     cycles,
     invalidRows,
+    danglingParents,
+    typedGraphValid: cycles.length === 0 && invalidRows.length === 0 && danglingParents.length === 0,
     typedNodeCount: byIdentity.size,
   };
 }

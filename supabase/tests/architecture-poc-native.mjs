@@ -5,10 +5,10 @@ import { readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { verifyPostgresIdentity } from "./database-safety.mjs";
+import { validateNativePostgresAdminTarget, verifyPostgresIdentity } from "./database-safety.mjs";
 import { classifyTransactionEnd } from "./transaction-outcome.mjs";
 import { analyzeTaskGraph } from "./task-graph-oracle.mjs";
-import { NOTE_NULL_MATRIX, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
+import { NOTE_LINK_CASES, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
 
 const { Client } = pg;
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -51,13 +51,8 @@ function baselineFinding(id, reproduced, expected, actual, details = {}) {
 }
 
 function nativeTarget(value) {
-  if (!value) throw new Error("PPD_PG_URL is required for the native architecture POC.");
-  const url = new URL(value);
-  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!["127.0.0.1", "::1"].includes(host) || decodeURIComponent(url.pathname.slice(1)) !== "postgres") {
-    throw new Error("PPD_PG_URL must point to a local loopback administrative database named postgres.");
-  }
-  return { url, host, port: Number(url.port || 5432), user: decodeURIComponent(url.username || "postgres") };
+  const target = validateNativePostgresAdminTarget(value);
+  return { ...target, port: Number(target.port), user: decodeURIComponent(target.url.username || "postgres") };
 }
 
 function namedClient(applicationName) {
@@ -248,9 +243,9 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
   await insertPublicTarget(db, "tasks", userA, "42", false);
   await insertPublicTarget(db, "tasks", userB, `cross-owner-${suffix}`);
 
-  const cases = NOTE_NULL_MATRIX.map((item) => ({
+  const cases = NOTE_LINK_CASES.map((item) => ({
     ...item,
-    id: item.type === "tasks" && item.id !== null ? targetIds.tasks : item.id,
+    id: item.type === "tasks" && item.id !== null ? (item.flag === true ? "42" : targetIds.tasks) : item.id,
   }));
   const results = [];
   const insertNote = async (caseItem, operation) => {
@@ -259,10 +254,15 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
     const sql = `insert into public.notes(user_id,id,id_is_number,created_at,updated_at,title,content,tags,is_pinned,linked_entity_type,linked_entity_id,linked_entity_id_is_number)
       values($1,$2,false,now(),now(),'matrix','','[]'::jsonb,false,$3,$4,$5)`;
     const write = await outcome(db, sql, params);
-    const inventory = await db.query("select count(*)::integer as count from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, noteId]);
+    const inventory = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [userA, noteId]);
     const accepted = write.ok;
     const expectedAccepted = caseItem.valid;
-    const postcondition = expectedAccepted ? Number(inventory.rows[0].count) === 1 : accepted ? Number(inventory.rows[0].count) === 1 : Number(inventory.rows[0].count) === 0;
+    const postcondition = accepted
+      ? inventory.rowCount === 1
+        && inventory.rows[0].linked_entity_type === caseItem.type
+        && inventory.rows[0].linked_entity_id === caseItem.id
+        && inventory.rows[0].linked_entity_id_is_number === caseItem.flag
+      : inventory.rowCount === 0;
     const item = {
       operation,
       case: caseItem.name,
@@ -272,7 +272,8 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
       expected: expectedAccepted ? "accepted" : "rejected",
       actual: accepted ? "accepted" : "rejected",
       sqlstate: write.sqlstate,
-      persisted_row_count: inventory.rows[0].count,
+      persisted_row_count: inventory.rowCount,
+      persisted_state: inventory.rows[0] ?? null,
       postcondition,
     };
     results.push(item);
@@ -314,9 +315,10 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
   }
 
   const acceptedInvalid = results.filter((item) => item.expected === "rejected" && item.actual === "accepted");
-  const incomplete = results.length !== 16 || results.some((item) => !item.postcondition);
+  const incomplete = results.length !== 18 || results.some((item) => !item.postcondition);
   const summary = {
-    expected_case_count: 16,
+    coverage_scope: "public.notes",
+    expected_case_count: 18,
     observed_case_count: results.length,
     accepted_invalid_count: acceptedInvalid.length,
     invalid_cases_accepted: acceptedInvalid.map((item) => `${item.operation}: ${item.case}`),
@@ -327,7 +329,7 @@ async function runPublicNoteNullMatrix(db, userA, userB) {
   baselineFinding("DB-02/CF-01", acceptedInvalid.length > 0,
     "Only all-NULL unlinked and fully valid typed links are accepted by INSERT and UPDATE.",
     acceptedInvalid.length ? `${acceptedInvalid.length} malformed NULL tuple(s) were accepted.` : "All malformed NULL tuples were rejected.", summary);
-  check("POC-01", "public Note INSERT/UPDATE NULL matrix ran all eight tuples and checked persisted postconditions", !incomplete, summary);
+  check("POC-01", "public.notes INSERT/UPDATE retained all eight NULL tuples, added numeric flag true, and checked persisted postconditions", !incomplete, summary);
   return summary;
 }
 
@@ -368,7 +370,8 @@ async function p01(db, observer) {
     const bypass = await outcome(db, noteInsertSql(model), [userA, `bad-type-${model}`, "unsupported", "anything", false]);
     check("POC-01", `${model} CHECK prevents a NULL-key MATCH SIMPLE bypass`, !bypass.ok && bypass.sqlstate === "23514", { sqlstate: bypass.sqlstate });
     const nullTypeBypass = await outcome(db, noteInsertSql(model), [userA, `null-type-${model}`, null, "dangling", false]);
-    check("POC-01", `${model} rejects NULL type with non-NULL target ID before MATCH SIMPLE can bypass`, !nullTypeBypass.ok && nullTypeBypass.sqlstate === "23514", { sqlstate: nullTypeBypass.sqlstate });
+    const bypassInventory = await db.query(`select count(*)::integer as count from poc.${model} where user_id=$1 and id in ($2,$3,$4)`, [userA, `bad-type-${model}`, `null-type-${model}`, `cross-${model}`]);
+    check("POC-01", `${model} rejects prototype bypass writes and leaves no rejected row`, !bypass.ok && bypass.sqlstate === "23514" && !nullTypeBypass.ok && nullTypeBypass.sqlstate === "23514" && Number(bypassInventory.rows[0].count) === 0, { unsupported_sqlstate: bypass.sqlstate, null_type_sqlstate: nullTypeBypass.sqlstate, rejected_rows: bypassInventory.rows[0].count, coverage_scope: `poc.${model}` });
   }
   const generatedWrite = await outcome(db, "update poc.notes_generated set task_id='direct' where id='numeric-notes_generated'");
   check("POC-01", "stored generated key rejects direct writes", !generatedWrite.ok && generatedWrite.sqlstate === "428C9", { sqlstate: generatedWrite.sqlstate });
@@ -914,6 +917,8 @@ async function main() {
         : "INCONCLUSIVE";
     const databaseGate = baselineStatus === "FAIL" || candidateStatus === "FAIL" || harnessStatus !== "PASS" ? "FAIL" : "PASS";
     evidence("SUMMARY","summary",{
+      suite: "architecture-poc-native",
+      terminal: true,
       overall_status:databaseGate,
       baseline_invariant_status:baselineStatus,
       baseline_findings:baselineFindings,

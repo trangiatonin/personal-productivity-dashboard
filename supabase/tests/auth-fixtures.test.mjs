@@ -1,6 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry, markAuthFixtureDeleted } from "./auth-fixtures.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry, inventoryThenClose, markAuthFixtureDeleted, paginateAuthAdminUsers } from "./auth-fixtures.mjs";
+
+test("Auth admin pagination visits all pages and rejects malformed or duplicate inventory", async () => {
+  const requested = [];
+  const users = await paginateAuthAdminUsers(async (page, perPage) => {
+    requested.push([page, perPage]);
+    return page === 1
+      ? { users: Array.from({ length: 2 }, (_, index) => ({ id: `page-one-${index}` })) }
+      : { users: [{ id: "page-two" }] };
+  }, { pageSize: 2, maxPages: 3 });
+  assert.deepEqual(requested, [[1, 2], [2, 2]]);
+  assert.equal(users.length, 3);
+  await assert.rejects(paginateAuthAdminUsers(async () => ({ users: "truncated" })), /malformed/);
+  await assert.rejects(paginateAuthAdminUsers(async (page) => page === 1
+    ? [{ id: "duplicate" }, { id: "other" }]
+    : [{ id: "duplicate" }], { pageSize: 2 }), /repeated user ID/);
+  await assert.rejects(paginateAuthAdminUsers(async () => Array.from({ length: 2 }, (_, index) => ({ id: `user-${index}` })), { pageSize: 2, maxPages: 1 }), /safety limit/);
+});
+
+test("final Auth inventory failure still closes the DB and keeps both cleanup failures", async () => {
+  let closed = false;
+  const inventoryFailure = new Error("injected final inventory failure");
+  const closeFailure = new Error("injected connection close failure");
+  await assert.rejects(inventoryThenClose({
+    inventory: async () => { throw inventoryFailure; },
+    close: async () => { closed = true; throw closeFailure; },
+  }), (error) => {
+    assert.equal(error instanceof AggregateError, true);
+    assert.deepEqual(error.errors, [inventoryFailure, closeFailure]);
+    return true;
+  });
+  assert.equal(closed, true);
+});
 
 test("Auth creation is registered before a failing login and can be cleaned up", async () => {
   const registry = [];
@@ -91,4 +123,14 @@ test("a registry cannot silently accept an identity from another run marker", as
     login: async () => ({ access_token: "unused" }),
   }), /outside this test run marker/);
   assert.equal(markAuthFixtureDeleted(registry, "foreign-user"), false);
+});
+
+test("cleanup refuses a registry identity whose email is not an exact current-run identity", async () => {
+  const registry = createAuthFixtureRegistry("ppd-r24-run-exact-005");
+  registry.users.push({ id: "foreign-user", email: `x-${registry.runMarker}-foreign@example.invalid`, status: "registered" });
+  let deleted = false;
+  const result = await cleanupRegisteredAuthUsers(registry, async () => { deleted = true; });
+  assert.equal(deleted, false);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.remaining.includes("foreign-user"), true);
 });

@@ -4,8 +4,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry } from "./auth-fixtures.mjs";
-import { NOTE_NULL_MATRIX, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
+import { cleanupRegisteredAuthUsers, createAndRegisterAuthUser, createAuthFixtureRegistry, paginateAuthAdminUsers } from "./auth-fixtures.mjs";
+import { NOTE_LINK_CASES, SUPPORTED_NOTE_LINK_TYPES } from "./note-link-contracts.mjs";
 import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
@@ -63,10 +63,11 @@ async function createLoginUser(baseUrl, anonKey, serviceKey, email, password, re
       return { id: user.id, email: user.email ?? email };
     },
     reconcile: async ({ email: exactEmail }) => {
-      const list = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100");
-      if (list.response.status !== 200) throw new Error(`Current-run Auth reconciliation returned HTTP ${list.response.status}.`);
-      const users = Array.isArray(list.value) ? list.value : list.value?.users;
-      if (!Array.isArray(users)) throw new Error("Current-run Auth reconciliation returned no user inventory.");
+      const users = await paginateAuthAdminUsers(async (page, perPage) => {
+        const list = await request(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users?page=${page}&perPage=${perPage}`);
+        if (list.response.status !== 200) throw new Error(`Current-run Auth reconciliation returned HTTP ${list.response.status}.`);
+        return list.value;
+      });
       return users.filter((user) => user.email === exactEmail);
     },
     login: async () => {
@@ -79,10 +80,11 @@ async function createLoginUser(baseUrl, anonKey, serviceKey, email, password, re
 }
 
 async function authUsersForMarker(baseUrl, serviceKey, marker) {
-  const response = await request(baseUrl, serviceKey, serviceKey, "/auth/v1/admin/users?page=1&perPage=100");
-  if (response.response.status !== 200) throw new Error(`Auth fixture inventory returned HTTP ${response.response.status}.`);
-  const users = Array.isArray(response.value) ? response.value : response.value?.users;
-  if (!Array.isArray(users)) throw new Error("Auth fixture inventory did not return a user list.");
+  const users = await paginateAuthAdminUsers(async (page, perPage) => {
+    const response = await request(baseUrl, serviceKey, serviceKey, `/auth/v1/admin/users?page=${page}&perPage=${perPage}`);
+    if (response.response.status !== 200) throw new Error(`Auth fixture inventory returned HTTP ${response.response.status}.`);
+    return response.value;
+  });
   return users.filter((user) => typeof user.email === "string" && user.email.startsWith(`${marker}-`));
 }
 
@@ -131,9 +133,9 @@ async function waitForTable(baseUrl, serviceKey, table) {
 }
 
 async function runNoteNullMatrix({ apiUrl, anonKey, user, suffix, targetIds, db }) {
-  const cases = NOTE_NULL_MATRIX.map((item) => ({
+  const cases = NOTE_LINK_CASES.map((item) => ({
     ...item,
-    id: item.type === "tasks" && item.id !== null ? targetIds.tasks : item.id,
+    id: item.type === "tasks" && item.id !== null ? (item.flag === true ? "42" : targetIds.tasks) : item.id,
   }));
   const results = [];
   for (const caseItem of cases) {
@@ -150,11 +152,16 @@ async function runNoteNullMatrix({ apiUrl, anonKey, user, suffix, targetIds, db 
     });
     const persisted = await db.query("select linked_entity_type,linked_entity_id,linked_entity_id_is_number from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, noteId]);
     const accepted = response.response.status === 201;
-    const postcondition = accepted ? persisted.rowCount === 1 : persisted.rowCount === 0;
+    const postcondition = accepted
+      ? persisted.rowCount === 1
+        && persisted.rows[0].linked_entity_type === caseItem.type
+        && persisted.rows[0].linked_entity_id === caseItem.id
+        && persisted.rows[0].linked_entity_id_is_number === caseItem.flag
+      : persisted.rowCount === 0;
     results.push({
       operation: "INSERT", case: caseItem.name, expected: caseItem.valid ? "accepted" : "rejected",
       actual: accepted ? "accepted" : "rejected", http_status: response.response.status,
-      sqlstate: response.value?.code ?? null, persisted_row_count: persisted.rowCount, postcondition,
+      sqlstate: response.value?.code ?? null, persisted_row_count: persisted.rowCount, persisted_state: persisted.rows[0] ?? null, postcondition,
       linked_entity_type: caseItem.type, linked_entity_id: caseItem.id, linked_entity_id_is_number: caseItem.flag,
     });
     if (accepted && !caseItem.valid) await db.query("delete from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, noteId]);
@@ -184,9 +191,10 @@ async function runNoteNullMatrix({ apiUrl, anonKey, user, suffix, targetIds, db 
   }
   await db.query("delete from public.notes where user_id=$1 and id=$2 and id_is_number=false", [user.id, updateId]);
   const invalidAccepted = results.filter((item) => item.expected === "rejected" && item.actual === "accepted");
-  const complete = results.length === 16 && results.every((item) => item.postcondition);
+  const complete = results.length === 18 && results.every((item) => item.postcondition);
   const summary = {
-    expected_case_count: 16,
+    coverage_scope: "public.notes",
+    expected_case_count: 18,
     observed_case_count: results.length,
     accepted_invalid_count: invalidAccepted.length,
     invalid_cases_accepted: invalidAccepted.map((item) => `${item.operation}: ${item.case}`),
@@ -195,7 +203,7 @@ async function runNoteNullMatrix({ apiUrl, anonKey, user, suffix, targetIds, db 
   };
   evidence("baseline_null_matrix_result", summary);
   recordBaselineFinding("DB-02/CF-01", invalidAccepted.length > 0, summary);
-  check("real PostgREST Note INSERT/UPDATE NULL matrix covered all eight combinations and verified stored state", complete, summary);
+  check("real PostgREST public.notes INSERT/UPDATE retained all eight NULL tuples, added numeric flag true, and verified stored state", complete, summary);
   return summary;
 }
 
@@ -262,6 +270,9 @@ async function main() {
   let tablesCreated = false;
   let runtimeComplete = false;
   let cleanupStatus = "NOT RUN";
+  let executionFailure;
+  const cleanupErrors = [];
+  let authCleanupFailures = [];
   try {
     await db.connect();
     const identity = await verifyPostgresIdentity(db, databaseTarget);
@@ -380,7 +391,8 @@ async function main() {
     const generatedKeysExpected = ["task_id", "task_id_is_number", "goal_id", "goal_id_is_number", "project_id", "project_id_is_number"];
     check("generated typed columns appear in raw SELECT * and are synchronized", generated.response.status === 201 && generatedKeysExpected.every((key) => generatedKeys.includes(key)) && generated.value?.[0]?.task_id === "shadow-target" && generated.value?.[0]?.task_id_is_number === false, { status: generated.response.status, keys: generatedKeys, task_id: generated.value?.[0]?.task_id });
     const generatedNullBypass = await request(apiUrl, anonKey, userA.token, `/rest/v1/${generatedTable}`, { method: "POST", prefer: "return=representation", body: { user_id: userA.id, id: `gen-null-${suffix}`, id_is_number: false, linked_entity_type: null, linked_entity_id: "dangling", linked_entity_id_is_number: false } });
-    check("generated-column prototype rejects null-type MATCH SIMPLE bypass", generatedNullBypass.response.status >= 400 && expectCode(generatedNullBypass, "23514"), { status: generatedNullBypass.response.status, code: generatedNullBypass.value?.code, message: generatedNullBypass.value?.message });
+    const generatedNullBypassState = await db.query(`select count(*)::integer as count from public.${generatedTable} where user_id=$1 and id=$2 and id_is_number=false`, [userA.id, `gen-null-${suffix}`]);
+    check("generated-column prototype rejects null-type MATCH SIMPLE bypass and persists no row", generatedNullBypass.response.status >= 400 && expectCode(generatedNullBypass, "23514") && Number(generatedNullBypassState.rows[0].count) === 0, { status: generatedNullBypass.response.status, code: generatedNullBypass.value?.code, persisted_row_count: generatedNullBypassState.rows[0].count, message: generatedNullBypass.value?.message, coverage_scope: `public.${generatedTable}` });
     const directGenerated = await request(apiUrl, anonKey, userA.token, rest(generatedTable, { user_id: `eq.${userA.id}`, id: `eq.gen-${suffix}` }), { method: "PATCH", prefer: "return=representation", body: { task_id: "forged" } });
     evidence("generated_direct_write_response", { status: directGenerated.response.status, code: directGenerated.value?.code ?? null, message: directGenerated.value?.message ?? null, sqlstate: directGenerated.value?.code ?? null });
     const directGeneratedState = await db.query(`select task_id,task_id_is_number from public.${generatedTable} where user_id=$1 and id=$2 and id_is_number=false`, [userA.id, `gen-${suffix}`]);
@@ -401,7 +413,8 @@ async function main() {
     const directShadow = await request(apiUrl, anonKey, userA.token, rest(shadowTable, { user_id: `eq.${userA.id}`, id: `eq.shadow-${suffix}` }), { method: "PATCH", prefer: "return=representation", body: { task_id: "forged-again", task_id_is_number: false } });
     check("ordinary shadow columns accept direct API writes but trigger overwrites them", shadow.response.status === 201 && directShadow.response.status === 200 && directShadow.value?.[0]?.task_id === "shadow-target" && directShadow.value?.[0]?.task_id_is_number === false, { insert_status: shadow.response.status, patch_status: directShadow.response.status, stored: directShadow.value?.[0] });
     const shadowNullBypass = await request(apiUrl, anonKey, userA.token, `/rest/v1/${shadowTable}`, { method: "POST", prefer: "return=representation", body: { user_id: userA.id, id: `shadow-null-${suffix}`, id_is_number: false, linked_entity_type: null, linked_entity_id: "dangling", linked_entity_id_is_number: false } });
-    check("ordinary-shadow prototype rejects null-type MATCH SIMPLE bypass", shadowNullBypass.response.status >= 400 && expectCode(shadowNullBypass, "23514"), { status: shadowNullBypass.response.status, code: shadowNullBypass.value?.code, message: shadowNullBypass.value?.message });
+    const shadowNullBypassState = await db.query(`select count(*)::integer as count from public.${shadowTable} where user_id=$1 and id=$2 and id_is_number=false`, [userA.id, `shadow-null-${suffix}`]);
+    check("ordinary-shadow prototype rejects null-type MATCH SIMPLE bypass and persists no row", shadowNullBypass.response.status >= 400 && expectCode(shadowNullBypass, "23514") && Number(shadowNullBypassState.rows[0].count) === 0, { status: shadowNullBypass.response.status, code: shadowNullBypass.value?.code, persisted_row_count: shadowNullBypassState.rows[0].count, message: shadowNullBypass.value?.message, coverage_scope: `public.${shadowTable}` });
 
     const contentUpdate = await request(apiUrl, anonKey, userA.token, rest(generatedTable, { user_id: `eq.${userA.id}`, id: `eq.gen-${suffix}` }), { method: "PATCH", prefer: "return=representation", body: { content: "content-only" } });
     check("generated Note business-field UPDATE preserves the generated link", contentUpdate.response.status === 200 && contentUpdate.value?.[0]?.task_id === "shadow-target", { status: contentUpdate.response.status, task_id: contentUpdate.value?.[0]?.task_id });
@@ -418,6 +431,8 @@ async function main() {
     evidence("application_repository_contract_review", repositoryContract);
     check("current LocalStorage repository/export contract is unchanged by DB-only POC", repositoryContract.backed_by_local_provider && repositoryContract.json_export_reads_repository && repositoryContract.json_import_documented_as_absent, repositoryContract);
     runtimeComplete = true;
+  } catch (error) {
+    executionFailure = error;
   } finally {
     if (tablesCreated) {
       try {
@@ -436,18 +451,32 @@ async function main() {
         evidence("prototype_tables_cleanup", { suffix, exit_code: cleanupOk ? 0 : 1, remaining: residue.rows[0].count, status: cleanupOk ? "PASS" : "FAIL" });
         if (!cleanupOk) failures.push("temporary PostgREST prototype tables remain");
       } catch (error) {
+        cleanupErrors.push(error);
         failures.push("temporary PostgREST prototype table cleanup failed");
         evidence("prototype_tables_cleanup", { suffix, exit_code: 1, status: "FAIL", message: error.message });
       }
     }
-    const cleanup = await cleanupRegisteredAuthUsers(registry, async (id) => {
-      const deleted = await request(apiUrl, serviceKey, serviceKey, `/auth/v1/admin/users/${id}`, { method: "DELETE" });
-      if (deleted.response.status !== 200 && deleted.response.status !== 204 && deleted.response.status !== 404) throw new Error(`Auth cleanup returned HTTP ${deleted.response.status}.`);
-    }, (id) => verifyAuthFixtureDeleted(apiUrl, serviceKey, db, id));
-    const usersAfter = await authUsersForMarker(apiUrl, serviceKey, registry.runMarker);
-    const collectionInventory = await Promise.all(registry.users.map(async (fixture) => ({ id: fixture.id, ...(await fixtureCollections(db, fixture.id)) })));
+    let cleanup = { deleted: [], failures: [], remaining: registry.users.filter((fixture) => fixture.status !== "verified_deleted").map((fixture) => fixture.id) };
+    let usersAfter = [];
+    let collectionInventory = [];
+    try {
+      cleanup = await cleanupRegisteredAuthUsers(registry, async (id) => {
+        const deleted = await request(apiUrl, serviceKey, serviceKey, `/auth/v1/admin/users/${id}`, { method: "DELETE" });
+        if (deleted.response.status !== 200 && deleted.response.status !== 204 && deleted.response.status !== 404) throw new Error(`Auth cleanup returned HTTP ${deleted.response.status}.`);
+      }, (id) => verifyAuthFixtureDeleted(apiUrl, serviceKey, db, id));
+      authCleanupFailures = cleanup.failures.map((item) => item.error);
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    try {
+      usersAfter = await authUsersForMarker(apiUrl, serviceKey, registry.runMarker);
+      collectionInventory = await Promise.all(registry.users.map(async (fixture) => ({ id: fixture.id, ...(await fixtureCollections(db, fixture.id)) })));
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
     const tablesClean = !tablesCreated || failures.every((failure) => !failure.includes("temporary PostgREST prototype tables"));
-    const authClean = cleanup.failures.length === 0 && cleanup.remaining.length === 0 && usersAfter.length === 0
+    const authClean = cleanupErrors.length === 0 && cleanup.failures.length === 0 && cleanup.remaining.length === 0 && usersAfter.length === 0
+      && collectionInventory.length === registry.users.length
       && collectionInventory.every((item) => Object.entries(item).filter(([key]) => key !== "id").every(([, count]) => Number(count) === 0));
     cleanupStatus = tablesClean && authClean ? "PASS" : "FAIL";
     evidence("auth_fixture_cleanup", {
@@ -455,26 +484,34 @@ async function main() {
       created_count: registry.users.length,
       deleted_count: cleanup.deleted.length,
       remaining_ids: cleanup.remaining,
-      failure_count: cleanup.failures.length,
+      failure_count: cleanup.failures.length + cleanupErrors.length,
       marker_inventory_after_count: usersAfter.length,
       collection_inventory: collectionInventory,
       status: authClean ? "PASS" : "FAIL",
     });
     if (!authClean) failures.push("temporary Auth fixture cleanup was not verified");
-    if (cleanup.failures.length) failures.push("temporary Auth users were not all deleted");
+    if (cleanup.failures.length || cleanupErrors.length) failures.push("temporary Auth users were not all deleted or inventoried");
     try {
       await db.end();
     } catch (error) {
       cleanupStatus = "FAIL";
+      cleanupErrors.push(error);
       failures.push("PostgREST POC database connection cleanup failed");
       evidence("database_connection_cleanup", { exit_code: 1, message: error.message });
     }
   }
+  if (executionFailure && (cleanupErrors.length || authCleanupFailures.length)) {
+    throw new AggregateError([executionFailure, ...cleanupErrors, ...authCleanupFailures], "PostgREST POC execution and cleanup both failed.");
+  }
+  if (executionFailure) throw executionFailure;
+  if (cleanupErrors.length || authCleanupFailures.length) throw new AggregateError([...cleanupErrors, ...authCleanupFailures], "PostgREST POC cleanup failed.");
   const baselineStatus = baselineFindings.some((item) => item.status === "FAIL") ? "FAIL" : baselineFindings.length ? "PASS" : "INCONCLUSIVE";
   const candidateStatus = failures.length ? "FAIL" : assertions ? "PASS" : "NOT RUN";
   const harnessStatus = cleanupStatus === "FAIL" ? "FAIL" : runtimeComplete && cleanupStatus === "PASS" ? "PASS" : "INCONCLUSIVE";
   const databaseGate = baselineStatus === "FAIL" || candidateStatus === "FAIL" || harnessStatus !== "PASS" ? "FAIL" : "PASS";
   evidence("summary", {
+    suite: "architecture-poc-postgrest",
+    terminal: true,
     status: databaseGate,
     baseline_invariant_status: baselineStatus,
     candidate_prototype_status: candidateStatus,

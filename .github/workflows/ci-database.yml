@@ -19,6 +19,9 @@ concurrency:
 
 jobs:
   postgres-native:
+    outputs:
+      database_gate: ${{ steps.native_evidence.outputs.database_gate }}
+      manifest_status: ${{ steps.native_evidence.outputs.manifest_status }}
     name: PostgreSQL 17 native migrations and concurrency
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -167,7 +170,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ci-evidence"
           node --input-type=module <<'NODE'
-          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+          import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
           import { nativeEvidence } from './supabase/tests/evidence.mjs';
 
           const logPath = `${process.env.RUNNER_TEMP}/native-runtime.log`;
@@ -197,11 +200,14 @@ jobs:
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/native.md`, report, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, report, { flag: 'a' });
+          const gate = report.match(/^- Database Quality Gate: (PASS|FAIL|NOT RUN)$/m)?.[1] ?? 'INCONCLUSIVE';
+          const manifest = report.match(/^- Native runtime required-evidence manifest: (PASS|FAIL|INCONCLUSIVE)/m)?.[1] ?? 'INCONCLUSIVE';
+          appendFileSync(process.env.GITHUB_OUTPUT, `database_gate=${gate}\nmanifest_status=${manifest}\n`);
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## Architecture POC\n\n- Native PostgreSQL POC: ${process.env.ARCHITECTURE_POC_RESULT ?? 'NOT RUN'}\n- Evidence: architecture-poc-native.jsonl artifact\n`, { flag: 'a' });
           NODE
 
       - name: Upload reviewed native evidence
-        if: always() && steps.native_evidence.outcome == 'success'
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: env-06-2-native-evidence-${{ github.run_id }}
@@ -225,6 +231,9 @@ jobs:
           fi
 
   supabase-local:
+    outputs:
+      database_gate: ${{ steps.local_evidence.outputs.database_gate }}
+      manifest_status: ${{ steps.local_evidence.outputs.manifest_status }}
     name: Fresh Supabase stack, pgTAP, Auth, and concurrency
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -346,8 +355,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ci-evidence"
           node --input-type=module <<'NODE'
-          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-          import { localEvidence } from './supabase/tests/evidence.mjs';
+          import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+          import { localEvidence, parseSuiteTerminalSummary } from './supabase/tests/evidence.mjs';
 
           const runtimePath = `${process.env.RUNNER_TEMP}/supabase-runtime.log`;
           const runtimeLog = existsSync(runtimePath) ? readFileSync(runtimePath, 'utf8') : '';
@@ -355,11 +364,10 @@ jobs:
           const databaseIdentity = runtimeLog.match(/DATABASE IDENTITY: database=postgres server=([^\s]+) server_version_num=(\d+)/);
           const evidencePath = `${process.env.RUNNER_TEMP}/local-concurrency-evidence.jsonl`;
           const architecturePath = `${process.env.RUNNER_TEMP}/architecture-poc-http.jsonl`;
-          const architectureEvents = existsSync(architecturePath)
-            ? readFileSync(architecturePath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean)
-            : [];
-          const architectureSummary = architectureEvents.find((event) => event.event === 'summary');
-          const architectureStatus = architectureSummary?.status ?? (architectureEvents.some((event) => event.status === 'INCONCLUSIVE') ? 'INCONCLUSIVE' : 'NOT OBSERVED');
+          const architectureEvidence = existsSync(architecturePath) ? readFileSync(architecturePath, 'utf8') : '';
+          const architectureTerminal = parseSuiteTerminalSummary(architectureEvidence, 'architecture-poc-postgrest');
+          const architectureSummary = architectureTerminal.summary;
+          const architectureStatus = architectureTerminal.complete ? (architectureSummary?.status ?? 'INCONCLUSIVE') : 'INCONCLUSIVE';
           const architectureExit = runtimeLog.match(/^POSTGREST POC EXIT CODE: (-?\d+)$/m);
           const report = localEvidence({
             commit: process.env.GITHUB_SHA,
@@ -377,8 +385,8 @@ jobs:
             tests: process.env.TEST_RESULT,
             stop: process.env.STOP_RESULT,
             testExitCode: process.env.TEST_EXIT_CODE?.trim() ? Number(process.env.TEST_EXIT_CODE) : undefined,
-            httpPoc: existsSync(architecturePath) ? readFileSync(architecturePath, 'utf8') : '',
-            httpPocOutcome: process.env.TEST_RESULT === 'skipped' ? 'skipped' : (architectureStatus === 'NOT OBSERVED' ? undefined : (architectureStatus === 'PASS' ? 'success' : 'failure')),
+            httpPoc: architectureEvidence,
+            httpPocOutcome: process.env.TEST_RESULT === 'skipped' ? 'skipped' : (architectureStatus === 'NOT OBSERVED' || architectureStatus === 'INCONCLUSIVE' ? undefined : (architectureStatus === 'PASS' ? 'success' : 'failure')),
             httpPocExitCode: architectureExit ? Number(architectureExit[1]) : undefined,
           });
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/supabase-local.md`, report, { mode: 0o600 });
@@ -386,10 +394,13 @@ jobs:
           const architectureReport = `# POC-05 PostgREST runtime evidence\n\n- Status: ${architectureStatus}\n- Assertions: ${architectureSummary?.assertions ?? 'NOT OBSERVED'}\n- Failed assertions: ${architectureSummary?.fail_count ?? 'NOT OBSERVED'}\n- Supabase local: ${process.env.START_RESULT ?? 'NOT RUN'}\n- Runtime evidence file: architecture-poc-http.jsonl\n`;
           writeFileSync(`${process.env.RUNNER_TEMP}/ci-evidence/architecture-poc-http.md`, architectureReport, { mode: 0o600 });
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## POC-05 PostgREST runtime\n\n- Result: ${architectureStatus}\n- Assertions: ${architectureSummary?.assertions ?? 'NOT OBSERVED'}\n- Runtime versions, HTTP status, response schema, SQLSTATE, and cleanup: see ` + '`' + 'architecture-poc-http.jsonl' + '`' + `.\n`, { flag: 'a' });
+          const gate = report.match(/^- Database Quality Gate: (PASS|FAIL|NOT RUN)$/m)?.[1] ?? 'INCONCLUSIVE';
+          const manifest = report.match(/^- Supabase runtime required-evidence manifest: (PASS|FAIL|INCONCLUSIVE)/m)?.[1] ?? 'INCONCLUSIVE';
+          appendFileSync(process.env.GITHUB_OUTPUT, `database_gate=${gate}\nmanifest_status=${manifest}\n`);
           NODE
 
       - name: Upload reviewed local Supabase evidence
-        if: always() && steps.local_evidence.outcome == 'success'
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: env-06-2-supabase-evidence-${{ github.run_id }}
@@ -410,3 +421,25 @@ jobs:
             echo 'Local database quality gate is not PASS; see the evidence artifact and step summary.' >&2
             exit 1
           fi
+
+  global-database-quality-gate:
+    name: Global required runtime evidence quality gate
+    needs: [postgres-native, supabase-local]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require PASS from both runtime manifests and database gates
+        env:
+          NATIVE_GATE: ${{ needs.postgres-native.outputs.database_gate }}
+          NATIVE_MANIFEST: ${{ needs.postgres-native.outputs.manifest_status }}
+          SUPABASE_GATE: ${{ needs.supabase-local.outputs.database_gate }}
+          SUPABASE_MANIFEST: ${{ needs.supabase-local.outputs.manifest_status }}
+        run: |
+          set -euo pipefail
+          printf 'Native database gate: %s; required evidence manifest: %s\n' "${NATIVE_GATE:-NOT OBSERVED}" "${NATIVE_MANIFEST:-NOT OBSERVED}"
+          printf 'Supabase database gate: %s; required evidence manifest: %s\n' "${SUPABASE_GATE:-NOT OBSERVED}" "${SUPABASE_MANIFEST:-NOT OBSERVED}"
+          if [[ "$NATIVE_GATE" != 'PASS' || "$NATIVE_MANIFEST" != 'PASS' || "$SUPABASE_GATE" != 'PASS' || "$SUPABASE_MANIFEST" != 'PASS' ]]; then
+            echo 'Global Database Quality Gate is FAIL: one or more required runtime evidence items are missing or not PASS.' >&2
+            exit 1
+          fi
+          echo 'Global Database Quality Gate is PASS: native and Supabase runtime evidence manifests passed.'

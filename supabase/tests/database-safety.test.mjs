@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
+  validateNativePostgresAdminTarget,
   validateLocalSupabaseApiTarget,
+  verifyEffectiveRuntimeSchema,
   verifyPostgresIdentity,
 } from "./database-safety.mjs";
 
@@ -39,6 +41,55 @@ test("local Auth target requires local project opt-in and configured loopback po
   assert.throws(() => validateLocalSupabaseApiTarget("https://example.com", localEnv), /configured HTTP/);
   assert.throws(() => validateLocalSupabaseApiTarget("http://127.0.0.1:54322", localEnv), /port 54321/);
   assert.throws(() => validateLocalSupabaseApiTarget("http://127.0.0.1:54321/?host=192.0.2.4", localEnv), /query or fragment/);
+});
+
+test("native administrative URL validation is shared and rejects protocol and URL option bypasses", () => {
+  const target = validateNativePostgresAdminTarget("postgresql://postgres:secret@127.0.0.1:5432/postgres");
+  assert.equal(target.host, "127.0.0.1");
+  assert.equal(target.database, "postgres");
+  assert.throws(() => validateNativePostgresAdminTarget("http://127.0.0.1:5432/postgres"), /must use PostgreSQL/);
+  assert.throws(() => validateNativePostgresAdminTarget("postgresql://127.0.0.1:5432/postgres?host=192.0.2.1"), /query or fragment/);
+  assert.throws(() => validateNativePostgresAdminTarget("postgresql://127.0.0.1:5432/postgres#other"), /query or fragment/);
+  assert.throws(() => validateNativePostgresAdminTarget("postgresql://localhost:5432/postgres"), /literal/);
+  assert.throws(() => validateNativePostgresAdminTarget("postgresql://127.0.0.1:5432/other"), /administrative database/);
+});
+
+test("effective runtime schema checks live tables, RLS policies, and constraints", async () => {
+  const expectedTables = ["finance", "goals", "habits", "notes", "projects", "tasks"];
+  const expectedCommands = ["DELETE", "INSERT", "SELECT", "UPDATE"];
+  const expectedConstraints = ["notes_linked_entity_pair", "notes_pkey", "notes_tags_nonblank", "projects_numeric_id_canonical", "tasks_no_self_parent", "tasks_numeric_id_canonical", "tasks_pkey"];
+  const client = {
+    query: async (sql, params) => {
+      if (sql.includes("pg_constraint")) return { rows: expectedConstraints.map((constraint_name) => ({ constraint_name, validated: false })), rowCount: expectedConstraints.length };
+      if (sql.includes("pg_class")) return { rows: expectedTables.map((table_name) => ({ table_name, rls_enabled: true })), rowCount: 6 };
+      if (sql.includes("pg_policies")) return { rows: expectedTables.map((table_name) => ({ table_name, commands: expectedCommands })), rowCount: 6 };
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  const verified = await verifyEffectiveRuntimeSchema(client);
+  assert.equal(verified.tables.length, 6);
+  assert.equal(verified.policies.length, 6);
+  assert.equal(verified.constraints.length, expectedConstraints.length);
+  const noRlsClient = { query: async (sql) => sql.includes("pg_constraint")
+    ? { rows: expectedConstraints.map((constraint_name) => ({ constraint_name, validated: false })), rowCount: expectedConstraints.length }
+    : sql.includes("pg_class")
+      ? { rows: expectedTables.map((table_name) => ({ table_name, rls_enabled: table_name !== "notes" })), rowCount: 6 }
+      : { rows: [], rowCount: 0 } };
+  await assert.rejects(verifyEffectiveRuntimeSchema(noRlsClient), /without RLS/);
+  const noPoliciesClient = { query: async (sql) => sql.includes("pg_constraint")
+    ? { rows: expectedConstraints.map((constraint_name) => ({ constraint_name, validated: false })), rowCount: expectedConstraints.length }
+    : sql.includes("pg_class")
+      ? { rows: expectedTables.map((table_name) => ({ table_name, rls_enabled: true })), rowCount: 6 }
+      : { rows: [], rowCount: 0 } };
+  await assert.rejects(verifyEffectiveRuntimeSchema(noPoliciesClient), /owner-policy commands/);
+  const noConstraintsClient = { query: async (sql) => sql.includes("pg_constraint")
+    ? { rows: [], rowCount: 0 }
+    : sql.includes("pg_class")
+    ? { rows: expectedTables.map((table_name) => ({ table_name, rls_enabled: true })), rowCount: 6 }
+    : sql.includes("pg_policies")
+      ? { rows: expectedTables.map((table_name) => ({ table_name, commands: expectedCommands })), rowCount: 6 }
+      : { rows: [], rowCount: 0 } };
+  await assert.rejects(verifyEffectiveRuntimeSchema(noConstraintsClient), /missing a required integrity constraint/);
 });
 
 test("connected PostgreSQL identity must match the approved loopback DB on version 17", async () => {

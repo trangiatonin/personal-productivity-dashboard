@@ -134,12 +134,18 @@ async function successfulQuery(connection, scenario, transaction, label, sql, pa
 
 async function openScenario(scenario) {
   const target = safeConnectionTarget();
+  const contextId = randomUUID();
   const token = randomUUID().replaceAll("-", "").slice(0, 8);
   const userId = randomUUID();
   const observer = client(`ppd4531-${scenario.toLowerCase()}-obs-${token}`);
   const transactionA = client(`ppd4531-${scenario.toLowerCase()}-a-${token}`);
   const transactionB = client(`ppd4531-${scenario.toLowerCase()}-b-${token}`);
   const connections = [observer, transactionA, transactionB];
+  evidence(scenario, "context_open", {
+    context_id: contextId,
+    expected_connections: connections.map((connection) => connection.application_name),
+    at: new Date().toISOString(),
+  });
 
   try {
     await Promise.all(connections.map((connection) => connection.connect()));
@@ -168,6 +174,7 @@ async function openScenario(scenario) {
       observed_database: row.database,
     });
     evidence(scenario, "connection_identity", {
+      context_id: contextId,
       target,
       observed: row,
       session_settings: {
@@ -183,6 +190,7 @@ async function openScenario(scenario) {
     });
     return {
       scenario,
+      contextId,
       target,
       userId,
       observer,
@@ -196,6 +204,16 @@ async function openScenario(scenario) {
     const cleanupFailures = endings.flatMap((result, index) => result.status === "rejected"
       ? [`${connections[index].application_name}: ${result.reason?.message ?? result.reason}`]
       : []);
+    evidence(scenario, "cleanup_complete", {
+      context_id: contextId,
+      inventory_verified: true,
+      inventory_scope: "scenario setup did not complete and no fixtures were created",
+      connections_closed: cleanupFailures.length === 0,
+      closed_connections: connections.filter((connection, index) => endings[index]?.status === "fulfilled").map((connection) => connection.application_name),
+      status: cleanupFailures.length ? "FAIL" : "PASS",
+      failures: cleanupFailures,
+      at: new Date().toISOString(),
+    });
     if (cleanupFailures.length) throw new AggregateError([error, ...cleanupFailures.map((message) => new Error(message))], "Scenario setup and connection cleanup failed.");
     throw error;
   }
@@ -419,25 +437,33 @@ async function cleanupScenario(context) {
     failures.push(`Fixture deletion or inventory verification failed: ${error.message}`);
   }
   const inventoryClear = inventory?.ok && Object.values(inventory.result.rows[0]).every((count) => Number(count) === 0);
-  evidence(context.scenario, "cleanup_complete", {
-    user_ids: cleanupUserIds,
-    deleted_auth_user: Boolean(deletion?.ok),
-    deleted_user_rows: deletion?.ok ? deletion.result.rowCount : null,
-    inventory_clear: inventoryClear,
-    remaining_fixture_rows: inventory?.ok ? inventory.result.rows[0] : null,
-    status: failures.length || !deletion?.ok || !inventoryClear ? "FAIL" : "PASS",
-    failures,
-    at: new Date().toISOString(),
-  });
   if (!deletion?.ok) failures.push(`Fixture deletion failed: ${deletion?.error?.message ?? "no result"}`);
   if (!inventoryClear) failures.push(`Fixture inventory did not verify empty: ${inventory?.ok ? JSON.stringify(inventory.result.rows[0]) : inventory?.error?.message ?? "no result"}`);
+  const closedConnections = [];
   for (const connection of context.connections) {
     try {
       await connection.end();
+      closedConnections.push(connection.application_name);
     } catch (error) {
       failures.push(`Connection ${connection.application_name} close failed: ${error.message}`);
     }
   }
+  const cleanupStatus = failures.length || !deletion?.ok || !inventoryClear || closedConnections.length !== context.connections.length ? "FAIL" : "PASS";
+  evidence(context.scenario, "cleanup_complete", {
+    context_id: context.contextId,
+    user_ids: cleanupUserIds,
+    deleted_auth_user: Boolean(deletion?.ok),
+    deleted_user_rows: deletion?.ok ? deletion.result.rowCount : null,
+    inventory_verified: Boolean(inventory?.ok),
+    inventory_clear: inventoryClear,
+    remaining_fixture_rows: inventory?.ok ? inventory.result.rows[0] : null,
+    expected_connections: context.connections.map((connection) => connection.application_name),
+    closed_connections: closedConnections,
+    connections_closed: closedConnections.length === context.connections.length,
+    status: cleanupStatus,
+    failures,
+    at: new Date().toISOString(),
+  });
   if (failures.length) throw new ScenarioIssue("FAIL", "Scenario fixture cleanup failed or could not be verified.", { failures });
 }
 
@@ -660,6 +686,12 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
       target_id: deleteTarget,
       note_id: noteId,
       state,
+      original_link: updateExistingNote ? { linked_entity_type: "tasks", linked_entity_id: oldTarget, linked_entity_id_is_number: false } : null,
+      original_link_preserved: updateExistingNote
+        ? state.note_state?.linked_entity_type === "tasks"
+          && state.note_state?.linked_entity_id === oldTarget
+          && state.note_state?.linked_entity_id_is_number === false
+        : null,
       invariant: state.dangling_note_count === 0,
     });
     requireInvariant(Number(state.dangling_note_count) === 0, "A1/A2 left a dangling note reference", { state });
@@ -668,6 +700,9 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
       .map((outcome) => outcome?.error?.code ?? outcome?.sqlstate ?? null)
       .filter(Boolean);
     const deadlockOccurred = sqlstates.includes("40P01");
+    const originalLinkPreserved = !updateExistingNote || (state.note_state?.linked_entity_type === "tasks"
+      && state.note_state?.linked_entity_id === oldTarget
+      && state.note_state?.linked_entity_id_is_number === false);
     evidence(scenario, "race_outcomes", {
       transaction_a_sqlstate: transactionAOutcome?.error?.code ?? transactionAFinal?.sqlstate ?? null,
       transaction_b_sqlstate: transactionBOutcome?.error?.code ?? transactionBFinal?.sqlstate ?? null,
@@ -676,6 +711,13 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
       transaction_a_committed: Boolean(transactionAFinal?.committed),
       transaction_b_committed: Boolean(transactionBFinal?.committed),
       schedule_observation: schedule.kind,
+      schedule_classification: schedule.kind === "blocked"
+        ? "observed_blocking"
+        : schedule.kind === "completed" && schedule.outcome?.ok === false
+          ? "fail_fast_rejection"
+          : "schedule_not_fully_established",
+      original_link: updateExistingNote ? { linked_entity_type: "tasks", linked_entity_id: oldTarget, linked_entity_id_is_number: false } : null,
+      original_link_preserved: updateExistingNote ? originalLinkPreserved : null,
       final_state: state,
     });
     if (deadlockOccurred) {
@@ -689,7 +731,8 @@ async function runNoteDeleteRace(scenario, updateExistingNote) {
     const deleteCommitted = Boolean(transactionAFinal?.committed);
     const deleteWon = deleteCommitted && !noteCommitted && Number(state.target_count) === 0
       && Number(state.dangling_note_count) === 0
-      && Number(state.note_count) === (updateExistingNote ? 1 : 0);
+      && Number(state.note_count) === (updateExistingNote ? 1 : 0)
+      && originalLinkPreserved;
     const noteWon = noteCommitted && !deleteCommitted && Number(state.target_count) === 1
       && Number(state.note_count) === 1
       && state.note_state?.linked_entity_type === "tasks"
@@ -1616,7 +1659,11 @@ test("A1–B4 plus expanded concurrency scenario summary", () => {
   const inconclusive = summary.filter((item) => item.status === "INCONCLUSIVE");
   const failures = summary.filter((item) => item.status === "FAIL");
   evidence("SUMMARY", "scenario_status_summary", {
+    suite: "concurrency",
+    terminal: true,
     scenarios: summary,
+    scenario_count: summary.length,
+    subscenario_count: summary.reduce((total, item) => total + (item.details?.subscenarios?.length ?? 0), 0),
     pass_count: summary.filter((item) => item.status === "PASS").length,
     fail_count: failures.length,
     inconclusive_count: inconclusive.length,

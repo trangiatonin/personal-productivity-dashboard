@@ -90,23 +90,38 @@ async function main() {
       control_user: await inventory(observer, controlUser),
       legacy_task_fixture: await taskFixture(observer, LEGACY_USER),
     };
-    const deleteResult = { ok: false, sqlstate: null, message: null, command_tag: null };
+    const deletion = {
+      statement: { attempted: false, ok: false, sqlstate: null, message: null, command_tag: null },
+      commit: { attempted: false, ok: false, sqlstate: null, message: null, command_tag: null },
+    };
     let rollbackTag = null;
     await deleter.query("begin");
     try {
       const deleted = await deleter.query("delete from auth.users where id=$1::uuid", [LEGACY_USER]);
-      deleteResult.ok = true;
-      deleteResult.command_tag = deleted.command;
-      const committed = await deleter.query("commit");
-      deleteResult.transaction_command_tag = committed.command;
+      deletion.statement = { attempted: true, ok: true, sqlstate: null, message: null, command_tag: deleted.command };
     } catch (error) {
-      deleteResult.sqlstate = error.code ?? null;
-      deleteResult.message = error.message;
+      deletion.statement = { attempted: true, ok: false, sqlstate: error.code ?? null, message: error.message, command_tag: null };
+    }
+    if (deletion.statement.ok) {
+      try {
+        deletion.commit.attempted = true;
+        const committed = await deleter.query("commit");
+        deletion.commit = { attempted: true, ok: true, sqlstate: null, message: null, command_tag: committed.command };
+      } catch (error) {
+        deletion.commit = { attempted: true, ok: false, sqlstate: error.code ?? null, message: error.message, command_tag: null };
+        try {
+          const rolledBack = await deleter.query("rollback");
+          rollbackTag = rolledBack.command;
+        } catch (rollbackError) {
+          deletion.commit.rollback_error = rollbackError.message;
+        }
+      }
+    } else {
       try {
         const rolledBack = await deleter.query("rollback");
         rollbackTag = rolledBack.command;
       } catch (rollbackError) {
-        deleteResult.rollback_error = rollbackError.message;
+        deletion.statement.rollback_error = rollbackError.message;
       }
     }
 
@@ -116,12 +131,12 @@ async function main() {
       legacy_task_fixture: await taskFixture(observer, LEGACY_USER),
     };
     const controlUnaffected = await sameControlState(observer, controlUser, before.control_user);
-    const targetAtomic = deleteResult.sqlstate === "23514"
+    const targetAtomic = deletion.statement.sqlstate === "23514"
       && JSON.stringify(after.legacy_user) === JSON.stringify(before.legacy_user)
       && JSON.stringify(after.legacy_task_fixture) === JSON.stringify(before.legacy_task_fixture);
     let status = "INCONCLUSIVE";
-    if (deleteResult.sqlstate === "23514" && targetAtomic && controlUnaffected && rollbackTag === "ROLLBACK") status = "CONFIRMED";
-    else if (deleteResult.ok && deleteResult.transaction_command_tag === "COMMIT"
+    if (deletion.statement.sqlstate === "23514" && targetAtomic && controlUnaffected && rollbackTag === "ROLLBACK") status = "CONFIRMED";
+    else if (deletion.statement.ok && deletion.commit.ok && deletion.commit.command_tag === "COMMIT"
       && after.legacy_user["auth.users"] === 0 && controlUnaffected) status = "NOT_REPRODUCED";
 
     await emit({
@@ -130,7 +145,9 @@ async function main() {
       database: target.database,
       postgres_major: Math.floor(identity.server_version_num / 10000),
       fixture_prerequisites: "PASS",
-      deletion: deleteResult,
+      deletion,
+      statement_sqlstate: deletion.statement.sqlstate,
+      commit_sqlstate: deletion.commit.sqlstate,
       rollback_command_tag: rollbackTag,
       atomicity_verified: targetAtomic,
       other_user_unaffected: controlUnaffected,

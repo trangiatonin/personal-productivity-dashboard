@@ -7,6 +7,7 @@ import {
   LOCAL_SUPABASE,
   validateDatabaseTestTarget,
   validateLocalSupabaseApiTarget,
+  verifyEffectiveRuntimeSchema,
   verifyPostgresIdentity,
 } from "./database-safety.mjs";
 
@@ -123,6 +124,8 @@ async function main() {
     const identity = await verifyPostgresIdentity(db, databaseTarget);
     console.log(`DATABASE IDENTITY: database=${identity.database} server=${identity.server_addr}:${identity.server_port} server_version_num=${identity.server_version_num}`);
     await verifyAppliedMigrations(db);
+    const effectiveSchema = await verifyEffectiveRuntimeSchema(db);
+    console.log(`EFFECTIVE RUNTIME SCHEMA: collections=${effectiveSchema.tables.length} RLS=enabled policies=${effectiveSchema.policies.length} constraints=${effectiveSchema.constraints.map((item) => `${item.constraint_name}:${item.validated ? "validated" : "not-validated"}`).join(",")}`);
   } finally {
     await db.end();
   }

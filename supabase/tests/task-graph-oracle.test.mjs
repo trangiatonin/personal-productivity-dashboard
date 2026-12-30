@@ -16,6 +16,7 @@ test("same task identity text belongs to independent user graphs", () => {
   const result = analyzeTaskGraph([task("u1", "same"), task("u2", "same")]);
   assert.equal(result.typedNodeCount, 2);
   assert.equal(result.acyclic, true);
+  assert.equal(result.typedGraphValid, true);
 });
 
 test("two-node and three-node cycles are found using typed parent identities", () => {
@@ -42,4 +43,17 @@ test("oracle catches a cycle introduced by a multi-row UPDATE", () => {
 
 test("parent pair inconsistency is not accepted as an acyclic graph", () => {
   assert.equal(isTaskGraphAcyclic([task("u", "a", false, "b", null)]), false);
+});
+
+test("typed graph oracle reports a dangling parent with its complete typed identity", () => {
+  const result = analyzeTaskGraph([task("u", "child", false, "missing", true)]);
+  assert.equal(result.acyclic, true);
+  assert.equal(result.typedGraphValid, false);
+  assert.deepEqual(result.danglingParents, [{
+    user_id: "u",
+    id: "child",
+    id_is_number: false,
+    parent_task_id: "missing",
+    parent_task_id_is_number: true,
+  }]);
 });
